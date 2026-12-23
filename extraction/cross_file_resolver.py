@@ -10,7 +10,12 @@ from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Iterable, Literal
 
-from extraction.ast_extractor import CodeEntity, ExtractionResult, Relationship
+from extraction.ast_extractor import (
+    CodeEntity,
+    ExtractionResult,
+    Relationship,
+    ResolutionStatus,
+)
 
 
 _ImportKind = Literal["module", "symbol", "wildcard"]
@@ -33,6 +38,7 @@ class _ImportBinding:
     kind: _ImportKind
     bound_module_name: str | None
     target_entity_id: str | None
+    resolution_status: ResolutionStatus
     relationship: Relationship
 
 
@@ -40,6 +46,7 @@ class _ImportBinding:
 class _ScopeLookup:
     value: CodeEntity | _ImportBinding | None
     blocked: bool
+    ambiguous: bool = False
 
 
 def _normalize_file_path(file_path: str) -> str:
@@ -193,8 +200,9 @@ def _relationship_id(
 def _with_resolution(
     relationship: Relationship,
     target_entity_id: str | None,
+    resolution_status: ResolutionStatus | None = None,
 ) -> Relationship:
-    status: Literal["resolved", "unresolved"] = (
+    status = resolution_status or (
         "resolved" if target_entity_id is not None else "unresolved"
     )
     if (
@@ -251,33 +259,75 @@ def _resolved_import_module(
 def _resolve_import_target(
     relationship: Relationship,
     index: _ModuleIndex,
-) -> tuple[CodeEntity | None, str | None]:
+) -> tuple[CodeEntity | None, str | None, ResolutionStatus]:
     attributes = relationship.attributes
     module_name = _resolved_import_module(relationship, index)
-    module = index.module_by_import_name(module_name)
+    module_candidates = {
+        record.entity.id: record
+        for record in index.by_import_name.get(module_name or "", ())
+    }
     imported_symbol = attributes.get("imported_symbol")
 
     if imported_symbol is None:
-        return (module.entity, module_name) if module is not None else (None, module_name)
-    if not isinstance(imported_symbol, str) or imported_symbol == "*" or module is None:
-        return None, module_name
+        if len(module_candidates) > 1:
+            return None, module_name, "ambiguous"
+        module = index.module_by_import_name(module_name)
+        if module is None:
+            return None, module_name, "unresolved"
+        return module.entity, module_name, "resolved"
+    if not isinstance(imported_symbol, str) or imported_symbol == "*":
+        return None, module_name, "unresolved"
+
+    if len(module_candidates) > 1:
+        symbol_candidates = {
+            entity.id: entity
+            for record in module_candidates.values()
+            for entity in record.symbols.get(imported_symbol, ())
+        }
+        submodule_name = (
+            f"{module_name}.{imported_symbol}" if module_name else imported_symbol
+        )
+        submodule_candidates = {
+            record.entity.id: record
+            for record in index.by_import_name.get(submodule_name, ())
+        }
+        if len(symbol_candidates) + len(submodule_candidates) > 1:
+            return None, module_name, "ambiguous"
+        return None, module_name, "unresolved"
+
+    module = index.module_by_import_name(module_name)
+    if module is None:
+        return None, module_name, "unresolved"
 
     if imported_symbol in module.symbols:
-        return index.module_symbol(module, imported_symbol), module_name
+        symbol_candidates = {
+            entity.id: entity for entity in module.symbols[imported_symbol]
+        }
+        if len(symbol_candidates) > 1:
+            return None, module_name, "ambiguous"
+        if symbol_candidates:
+            return next(iter(symbol_candidates.values())), module_name, "resolved"
 
     submodule_name = (
         f"{module_name}.{imported_symbol}" if module_name else imported_symbol
     )
+    submodule_candidates = {
+        record.entity.id: record
+        for record in index.by_import_name.get(submodule_name, ())
+    }
+    if len(submodule_candidates) > 1:
+        return None, module_name, "ambiguous"
     submodule = index.module_by_import_name(submodule_name)
     if submodule is None:
-        return None, module_name
-    return submodule.entity, module_name
+        return None, module_name, "unresolved"
+    return submodule.entity, module_name, "resolved"
 
 
 def _binding_for_import(
     relationship: Relationship,
     target: CodeEntity | None,
     resolved_module_name: str | None,
+    resolution_status: ResolutionStatus,
     index: _ModuleIndex,
 ) -> _ImportBinding:
     attributes = relationship.attributes
@@ -300,6 +350,7 @@ def _binding_for_import(
             kind="module",
             bound_module_name=bound_module_name,
             target_entity_id=target.id if target is not None else None,
+            resolution_status=resolution_status,
             relationship=relationship,
         )
 
@@ -310,6 +361,7 @@ def _binding_for_import(
             kind="wildcard",
             bound_module_name=resolved_module_name,
             target_entity_id=None,
+            resolution_status=resolution_status,
             relationship=relationship,
         )
 
@@ -332,6 +384,7 @@ def _binding_for_import(
         kind=kind,
         bound_module_name=target_module_name,
         target_entity_id=target.id if target is not None else None,
+        resolution_status=resolution_status,
         relationship=relationship,
     )
 
@@ -339,17 +392,28 @@ def _binding_for_import(
 def _prepare_import_resolutions(
     extraction_results: tuple[ExtractionResult, ...],
     index: _ModuleIndex,
-) -> tuple[dict[int, str | None], list[_ImportBinding]]:
-    targets: dict[int, str | None] = {}
+) -> tuple[dict[int, tuple[str | None, ResolutionStatus]], list[_ImportBinding]]:
+    targets: dict[int, tuple[str | None, ResolutionStatus]] = {}
     bindings: list[_ImportBinding] = []
     for result in extraction_results:
         for relationship in result.relationships:
             if relationship.type != "IMPORTS":
                 continue
-            target, module_name = _resolve_import_target(relationship, index)
-            targets[id(relationship)] = target.id if target is not None else None
+            target, module_name, status = _resolve_import_target(
+                relationship, index
+            )
+            targets[id(relationship)] = (
+                target.id if target is not None else None,
+                status,
+            )
             bindings.append(
-                _binding_for_import(relationship, target, module_name, index)
+                _binding_for_import(
+                    relationship,
+                    target,
+                    module_name,
+                    status,
+                    index,
+                )
             )
     return targets, bindings
 
@@ -422,14 +486,14 @@ def _position_precedes_or_matches(
 def _visible_import(
     bindings: list[_ImportBinding],
     call: Relationship,
-) -> _ImportBinding | None:
+) -> tuple[_ImportBinding | None, bool]:
     eligible = [
         binding
         for binding in bindings
         if _position_precedes_or_matches(binding.relationship, call)
     ]
     if not eligible:
-        return None
+        return None, False
     latest_position = max(
         (binding.relationship.start_line, binding.relationship.start_column)
         for binding in eligible
@@ -445,10 +509,11 @@ def _visible_import(
             binding.kind,
             binding.bound_module_name,
             binding.target_entity_id,
+            binding.resolution_status,
         )
         for binding in latest
     }
-    return latest[0] if len(identities) == 1 else None
+    return (latest[0], False) if len(identities) == 1 else (None, True)
 
 
 def _visible_definition(
@@ -502,8 +567,8 @@ def _lookup_name(
         if symbol is not None and symbol.is_imported():
             if symbol.is_assigned():
                 return _ScopeLookup(None, True)
-            binding = _visible_import(imports, call)
-            return _ScopeLookup(binding, True)
+            binding, ambiguous = _visible_import(imports, call)
+            return _ScopeLookup(binding, True, ambiguous)
 
         definitions = index.definitions_by_parent.get((scope_id, name), [])
         if symbol is not None and symbol.is_namespace():
@@ -513,7 +578,8 @@ def _lookup_name(
         if symbol is not None and symbol.is_local():
             return _ScopeLookup(None, True)
         if imports:
-            return _ScopeLookup(_visible_import(imports, call), True)
+            binding, ambiguous = _visible_import(imports, call)
+            return _ScopeLookup(binding, True, ambiguous)
         if definitions:
             return _ScopeLookup(_visible_definition(definitions, call), True)
         if scope_id in wildcard_scopes:
@@ -526,10 +592,10 @@ def _method_receiver_target(
     call: Relationship,
     callable_name: str,
     index: _ModuleIndex,
-) -> CodeEntity | None:
+) -> tuple[CodeEntity | None, bool]:
     parts = callable_name.split(".")
     if len(parts) != 2 or not all(part.isidentifier() for part in parts):
-        return None
+        return None, False
     receiver_name, method_name = parts
     current_id: str | None = call.source_entity_id
     visited: set[str] = set()
@@ -538,10 +604,10 @@ def _method_receiver_target(
         visited.add(current_id)
         current = index.entities_by_id.get(current_id)
         if current is None:
-            return None
+            return None, False
         symbols = index.scope_symbols.get(current_id)
         if symbols is None:
-            return None
+            return None, False
         receiver_symbol = symbols.get(receiver_name)
 
         if current.type == "method":
@@ -559,10 +625,10 @@ def _method_receiver_target(
                 or not receiver_symbol.is_parameter()
                 or receiver_symbol.is_assigned()
             ):
-                return None
+                return None, False
             class_id = current.attributes.get("parent_entity_id")
             if not isinstance(class_id, str):
-                return None
+                return None, False
             methods = [
                 entity
                 for entity in index.definitions_by_parent.get(
@@ -571,17 +637,19 @@ def _method_receiver_target(
                 if entity.type == "method"
             ]
             unique = {entity.id: entity for entity in methods}
-            return next(iter(unique.values())) if len(unique) == 1 else None
+            if len(unique) > 1:
+                return None, True
+            return (next(iter(unique.values())), False) if unique else (None, False)
 
         if receiver_symbol is not None:
             if receiver_symbol.is_free():
                 pass
             else:
-                return None
+                return None, False
 
         parent_id = current.attributes.get("parent_entity_id")
         current_id = parent_id if isinstance(parent_id, str) else None
-    return None
+    return None, False
 
 
 def _resolve_module_attribute_call(
@@ -590,31 +658,54 @@ def _resolve_module_attribute_call(
     index: _ModuleIndex,
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
-) -> CodeEntity | None:
+) -> tuple[CodeEntity | None, bool]:
     parts = callable_name.split(".")
     if len(parts) < 2 or not all(part.isidentifier() for part in parts):
-        return None
+        return None, False
 
     lookup = _lookup_name(parts[0], call, index, bindings_by_scope, wildcard_scopes)
+    if lookup.ambiguous:
+        return None, True
     if not isinstance(lookup.value, _ImportBinding):
-        return None
+        return None, False
     binding = lookup.value
+    if binding.resolution_status == "ambiguous":
+        return None, True
     if binding.kind != "module" or binding.bound_module_name is None:
-        return None
+        return None, False
 
     module_parts = binding.bound_module_name.split(".") + parts[1:]
     if len(module_parts) < 2:
-        return None
+        return None, False
     module_name = ".".join(module_parts[:-1])
+    module_candidates = {
+        record.entity.id
+        for record in index.by_import_name.get(module_name, ())
+    }
+    if len(module_candidates) > 1:
+        return None, True
     module = index.module_by_import_name(module_name)
     if module is None:
-        return None
+        return None, False
 
     symbol_name = module_parts[-1]
     if symbol_name in module.symbols:
-        return index.module_symbol(module, symbol_name)
-    submodule = index.module_by_import_name(f"{module_name}.{symbol_name}")
-    return submodule.entity if submodule is not None else None
+        symbol_candidates = {
+            entity.id: entity for entity in module.symbols[symbol_name]
+        }
+        if len(symbol_candidates) > 1:
+            return None, True
+        target = next(iter(symbol_candidates.values()), None)
+        return (target, False)
+    submodule_name = f"{module_name}.{symbol_name}"
+    submodule_candidates = {
+        record.entity.id
+        for record in index.by_import_name.get(submodule_name, ())
+    }
+    if len(submodule_candidates) > 1:
+        return None, True
+    submodule = index.module_by_import_name(submodule_name)
+    return (submodule.entity, False) if submodule is not None else (None, False)
 
 
 def _resolve_call_target(
@@ -622,26 +713,31 @@ def _resolve_call_target(
     index: _ModuleIndex,
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
-) -> str | None:
+) -> tuple[str | None, ResolutionStatus]:
     attributes = call.attributes
     callable_name = attributes.get("callable_name")
     call_category = attributes.get("call_category")
     if not isinstance(callable_name, str) or call_category == "dynamic":
-        return None
+        return None, "unresolved"
     if callable_name in {"__import__", "importlib.import_module"}:
-        return None
+        return None, "unresolved"
 
     if "." in callable_name:
-        target = _resolve_module_attribute_call(
+        target, ambiguous = _resolve_module_attribute_call(
             call,
             callable_name,
             index,
             bindings_by_scope,
             wildcard_scopes,
         )
-        if target is None:
-            target = _method_receiver_target(call, callable_name, index)
-        return target.id if target is not None else None
+        if target is not None:
+            return target.id, "resolved"
+        if ambiguous:
+            return None, "ambiguous"
+        target, ambiguous = _method_receiver_target(call, callable_name, index)
+        if target is not None:
+            return target.id, "resolved"
+        return None, "ambiguous" if ambiguous else "unresolved"
 
     lookup = _lookup_name(
         callable_name,
@@ -650,18 +746,23 @@ def _resolve_call_target(
         bindings_by_scope,
         wildcard_scopes,
     )
+    if lookup.ambiguous:
+        return None, "ambiguous"
     if isinstance(lookup.value, CodeEntity):
-        return lookup.value.id
+        return lookup.value.id, "resolved"
     if isinstance(lookup.value, _ImportBinding):
-        return lookup.value.target_entity_id
-    return None
+        if lookup.value.resolution_status == "ambiguous":
+            return None, "ambiguous"
+        if lookup.value.target_entity_id is not None:
+            return lookup.value.target_entity_id, "resolved"
+    return None, "unresolved"
 
 
 def _prepare_call_resolutions(
     extraction_results: tuple[ExtractionResult, ...],
     index: _ModuleIndex,
     bindings: list[_ImportBinding],
-) -> dict[int, str | None]:
+) -> dict[int, tuple[str | None, ResolutionStatus]]:
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]] = defaultdict(list)
     wildcard_scopes: set[str] = set()
     for binding in bindings:
@@ -675,7 +776,7 @@ def _prepare_call_resolutions(
     for entity_id, entity in index.scope_entities.items():
         index.scope_symbols[entity_id] = _scope_symbol_table(entity)
 
-    targets: dict[int, str | None] = {}
+    targets: dict[int, tuple[str | None, ResolutionStatus]] = {}
     for result in extraction_results:
         for relationship in result.relationships:
             if relationship.type == "CALLS":
@@ -709,18 +810,28 @@ def resolve_cross_file_relationships(
         seen_ids: set[str] = set()
         for relationship in result.relationships:
             if relationship.type == "IMPORTS":
-                target_entity_id = import_targets.get(id(relationship))
-                updated = _with_resolution(relationship, target_entity_id)
+                target_entity_id, status = import_targets.get(
+                    id(relationship),
+                    (None, "unresolved"),
+                )
+                updated = _with_resolution(relationship, target_entity_id, status)
             elif relationship.type == "CALLS":
-                target_entity_id = call_targets.get(id(relationship))
-                updated = _with_resolution(relationship, target_entity_id)
+                target_entity_id, status = call_targets.get(
+                    id(relationship),
+                    (None, "unresolved"),
+                )
+                updated = _with_resolution(relationship, target_entity_id, status)
             elif (
                 relationship.resolution_status == "resolved"
                 and relationship.target_entity_id not in valid_entity_ids
             ):
                 updated = _with_resolution(relationship, None)
-            elif relationship.resolution_status == "unresolved":
-                updated = _with_resolution(relationship, None)
+            elif relationship.resolution_status in {"unresolved", "ambiguous"}:
+                updated = _with_resolution(
+                    relationship,
+                    None,
+                    relationship.resolution_status,
+                )
             else:
                 updated = relationship
 

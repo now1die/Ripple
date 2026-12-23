@@ -524,13 +524,38 @@ def test_external_missing_wildcard_and_dynamic_imports_remain_unresolved(
 
     imports = _relationships(results, "main.py", "IMPORTS")
     assert all(relationship.target_entity_id is None for relationship in imports)
+    assert all(relationship.resolution_status == "unresolved" for relationship in imports)
     calls = _relationships(results, "main.py", "CALLS")
     assert calls
     assert all(relationship.target_entity_id is None for relationship in calls)
     assert all(relationship.resolution_status == "unresolved" for relationship in calls)
 
 
-def test_ambiguous_module_and_symbol_candidates_remain_unresolved(
+def test_missing_imported_symbol_and_call_remain_unresolved(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def present():\n    pass\n",
+            "main.py": "from helpers import missing\nmissing()\n",
+        },
+    )
+
+    imported = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="missing"
+    )
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="missing"
+    )
+    assert imported.target_entity_id is None
+    assert imported.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+    assert call.file_path == "main.py"
+    assert call.start_line == 1
+    assert call.attributes["callable_name"] == "missing"
+
+
+def test_ambiguous_module_and_symbol_candidates_are_not_selected(
     tmp_path: Path,
 ) -> None:
     results = _resolve(
@@ -538,20 +563,83 @@ def test_ambiguous_module_and_symbol_candidates_remain_unresolved(
         {
             "ambiguous.py": "def work():\n    pass\ndef work():\n    pass\n",
             "main.py": (
+                "import package\n"
                 "from ambiguous import work\n"
                 "from package import value\n"
+                "from package import missing\n"
                 "work()\n"
                 "value()\n"
+                "package.value()\n"
+                "missing()\n"
             ),
-            "package.py": "value = 1\n",
-            "package/__init__.py": "value = 2\n",
+            "package.py": "def value():\n    return 1\n",
+            "package/__init__.py": "def value():\n    return 2\n",
         },
     )
 
     imports = _relationships(results, "main.py", "IMPORTS")
     calls = _relationships(results, "main.py", "CALLS")
-    assert all(relationship.target_entity_id is None for relationship in imports)
-    assert all(relationship.target_entity_id is None for relationship in calls)
+    ambiguous_imports = [
+        relationship
+        for relationship in imports
+        if relationship.attributes["imported_symbol"] in {None, "work", "value"}
+    ]
+    assert len(ambiguous_imports) == 3
+    assert all(
+        relationship.resolution_status == "ambiguous"
+        and relationship.target_entity_id is None
+        for relationship in ambiguous_imports
+    )
+    duplicate_work_definitions = [
+        entity
+        for entity in _result_for(results, "ambiguous.py").entities
+        if entity.type == "function" and entity.name == "work"
+    ]
+    assert len(duplicate_work_definitions) == 2
+
+    ambiguous_calls = [
+        relationship
+        for relationship in calls
+        if relationship.attributes["callable_name"]
+        in {"work", "value", "package.value"}
+    ]
+    assert len(ambiguous_calls) == 3
+    assert all(
+        relationship.resolution_status == "ambiguous"
+        and relationship.target_entity_id is None
+        for relationship in ambiguous_calls
+    )
+    assert all(
+        relationship.source_entity_id == _module(results, "main.py").id
+        for relationship in ambiguous_calls
+    )
+    missing_import = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="missing"
+    )
+    missing_call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="missing"
+    )
+    assert missing_import.resolution_status == "unresolved"
+    assert missing_import.target_entity_id is None
+    assert missing_call.resolution_status == "unresolved"
+    assert missing_call.target_entity_id is None
+
+    resolved_again = resolve_cross_file_relationships(results)
+    assert [
+        (relationship.id, relationship.resolution_status, relationship.target_entity_id)
+        for relationship in _relationships(resolved_again, "main.py", "IMPORTS")
+    ] == [
+        (relationship.id, relationship.resolution_status, relationship.target_entity_id)
+        for relationship in imports
+    ]
+    assert [
+        (relationship.id, relationship.resolution_status, relationship.target_entity_id)
+        for relationship in _relationships(resolved_again, "main.py", "CALLS")
+    ] == [
+        (relationship.id, relationship.resolution_status, relationship.target_entity_id)
+        for relationship in calls
+    ]
+    json.dumps([result.to_dict() for result in resolved_again])
 
 
 def test_same_basename_in_distinct_packages_does_not_confuse_resolution(
@@ -646,6 +734,11 @@ def test_resolution_is_idempotent_preserves_integrity_and_serialization(
     ] == [
         [(relationship.id, relationship.target_entity_id) for relationship in result.relationships]
         for result in twice
+    ]
+    assert [
+        [entity.id for entity in result.entities] for result in initial
+    ] == [
+        [entity.id for entity in result.entities] for result in twice
     ]
     assert len([relationship.id for relationship in relationships]) == len(
         {relationship.id for relationship in relationships}

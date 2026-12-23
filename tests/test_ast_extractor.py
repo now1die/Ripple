@@ -2,8 +2,14 @@
 
 import base64
 import json
+from dataclasses import replace
 
-from extraction.ast_extractor import ExtractionResult, extract_code_entities
+import pytest
+
+from extraction.ast_extractor import (
+    ExtractionResult,
+    extract_code_entities,
+)
 from ingestion.parser import parse_source
 
 
@@ -494,3 +500,197 @@ def test_decorator_metadata_is_json_serializable_with_source_ranges() -> None:
     )
     assert base64.b64decode(argument["source_range"]) == b"scope='session'"
     assert function["attributes"]["is_pytest_fixture"] is True
+
+
+def test_function_id_is_unchanged_when_blank_lines_are_inserted_before_it() -> None:
+    original = _extract("def calculate():\n    return 10\n")
+    modified = _extract("\n\n\ndef calculate():\n    return 10\n")
+
+    original_function = _entities(original, "function")[0]
+    modified_function = _entities(modified, "function")[0]
+    assert original_function.id == modified_function.id
+
+
+def test_unrelated_comments_do_not_change_existing_entity_ids() -> None:
+    original = _extract(
+        "class Example:\n"
+        "    def run(self):\n"
+        "        pass\n"
+        "\n"
+        "def display():\n"
+        "    pass\n"
+    )
+    modified = _extract(
+        "# unrelated file comment\n"
+        "\n"
+        "class Example:\n"
+        "    def run(self):\n"
+        "        pass\n"
+        "\n"
+        "# another unrelated comment\n"
+        "def display():\n"
+        "    pass\n"
+    )
+
+    assert {entity.qualified_name: entity.id for entity in original.entities} == {
+        entity.qualified_name: entity.id for entity in modified.entities
+    }
+
+
+def test_blank_lines_inside_one_function_do_not_change_entity_ids() -> None:
+    original = _extract(
+        "def calculate():\n"
+        "    value = 10\n"
+        "    return value\n"
+        "\n"
+        "def display():\n"
+        "    pass\n"
+    )
+    modified = _extract(
+        "def calculate():\n"
+        "    value = 10\n"
+        "\n"
+        "\n"
+        "    return value\n"
+        "\n"
+        "def display():\n"
+        "    pass\n"
+    )
+
+    assert {entity.qualified_name: entity.id for entity in original.entities} == {
+        entity.qualified_name: entity.id for entity in modified.entities
+    }
+
+
+def test_file_path_changes_entity_ids() -> None:
+    first = _extract("def work():\n    pass\n", "pkg/first.py")
+    second = _extract("def work():\n    pass\n", "pkg/second.py")
+
+    first_ids = {entity.id for entity in first.entities}
+    second_ids = {entity.id for entity in second.entities}
+    first_function = _entities(first, "function")[0]
+    second_function = _entities(second, "function")[0]
+
+    assert first_function.file_path != second_function.file_path
+    assert first_function.id != second_function.id
+    assert first_ids.isdisjoint(second_ids)
+
+
+def test_module_class_function_and_method_ids_are_deterministic() -> None:
+    source = (
+        "class Worker:\n"
+        "    def run(self):\n"
+        "        pass\n"
+        "\n"
+        "def work():\n"
+        "    pass\n"
+    )
+    first = _extract(source, "pkg/work.py")
+    second = _extract(source, "pkg/work.py")
+
+    identity = lambda entity: (entity.type, entity.qualified_name)
+    first_ids = {identity(entity): entity.id for entity in first.entities}
+    second_ids = {identity(entity): entity.id for entity in second.entities}
+
+    assert {entity_type for entity_type, _ in first_ids} == {
+        "module",
+        "class",
+        "method",
+        "function",
+    }
+    assert first_ids == second_ids
+
+
+def test_duplicate_qualified_names_have_distinct_repeatable_ids() -> None:
+    source = (
+        "def process():\n"
+        "    pass\n"
+        "\n"
+        "def process():\n"
+        "    return 10\n"
+    )
+    first = _entities(_extract(source), "function")
+    repeated = _entities(_extract(source), "function")
+
+    assert len(first) == 2
+    assert first[0].qualified_name == first[1].qualified_name
+    assert first[0].id != first[1].id
+    assert [entity.id for entity in first] == [entity.id for entity in repeated]
+
+
+def test_qualified_name_changes_entity_id() -> None:
+    original = _entities(_extract("def calculate():\n    pass\n"), "function")[0]
+    renamed = _entities(_extract("def compute():\n    pass\n"), "function")[0]
+
+    assert original.qualified_name != renamed.qualified_name
+    assert original.id != renamed.id
+
+
+def test_relationship_ids_are_unique_and_entity_references_are_valid() -> None:
+    result = _extract(
+        "class Base:\n"
+        "    pass\n"
+        "\n"
+        "class Child(Base):\n"
+        "    def run(self):\n"
+        "        helper()\n"
+        "\n"
+        "def helper():\n"
+        "    pass\n"
+        "\n"
+        "from pkg import item\n"
+    )
+    entity_ids = {entity.id for entity in result.entities}
+    relationship_ids = [relationship.id for relationship in result.relationships]
+
+    assert len(relationship_ids) == len(set(relationship_ids))
+    assert all(
+        relationship.source_entity_id in entity_ids
+        for relationship in result.relationships
+    )
+    assert all(
+        relationship.target_entity_id is None
+        or relationship.target_entity_id in entity_ids
+        for relationship in result.relationships
+    )
+
+
+def test_relationship_status_validation_accepts_only_consistent_statuses() -> None:
+    result = _extract("def run():\n    helper()\n")
+    contains = _relationships(result, "CONTAINS")[0]
+    call = _relationships(result, "CALLS")[0]
+    ambiguous_call = replace(call, resolution_status="ambiguous")
+
+    assert contains.resolution_status == "resolved"
+    assert contains.target_entity_id is not None
+    assert call.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+    assert ambiguous_call.resolution_status == "ambiguous"
+    assert ambiguous_call.target_entity_id is None
+    with pytest.raises(ValueError, match="Unsupported relationship"):
+        replace(call, resolution_status="invalid")
+    with pytest.raises(ValueError, match="require a target"):
+        replace(call, resolution_status="resolved")
+    with pytest.raises(ValueError, match="must not have one"):
+        replace(contains, resolution_status="ambiguous")
+
+
+def test_relationship_statuses_are_json_serializable() -> None:
+    result = _extract("def run():\n    helper()\n")
+    call = _relationships(result, "CALLS")[0]
+    ambiguous_call = replace(call, resolution_status="ambiguous")
+    serialized = json.loads(
+        json.dumps(
+            [
+                _relationships(result, "CONTAINS")[0].to_dict(),
+                call.to_dict(),
+                ambiguous_call.to_dict(),
+            ]
+        )
+    )
+
+    assert [relationship["resolution_status"] for relationship in serialized] == [
+        "resolved",
+        "unresolved",
+        "ambiguous",
+    ]

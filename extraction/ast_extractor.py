@@ -21,6 +21,7 @@ from ingestion.parser import ParseResult, SyntaxErrorInfo
 
 EntityType = Literal["module", "class", "function", "method"]
 RelationshipType = Literal["CONTAINS", "IMPORTS", "CALLS", "INHERITS"]
+ResolutionStatus = Literal["resolved", "unresolved", "ambiguous"]
 
 
 def _encoded_source_range(source_range: bytes) -> dict[str, str]:
@@ -65,7 +66,11 @@ class CodeEntity:
 
 @dataclass(frozen=True)
 class Relationship:
-    """An extracted relationship with source evidence and resolution status."""
+    """A relationship with source evidence and a validated target status.
+
+    Resolved relationships require a target entity ID. Unresolved and
+    ambiguous relationships must not contain one.
+    """
 
     id: str
     type: RelationshipType
@@ -77,8 +82,22 @@ class Relationship:
     start_column: int
     end_column: int
     attributes: dict[str, object]
-    resolution_status: Literal["resolved", "unresolved"]
+    resolution_status: ResolutionStatus
     source_range: bytes
+
+    def __post_init__(self) -> None:
+        if self.resolution_status not in ("resolved", "unresolved", "ambiguous"):
+            raise ValueError(
+                f"Unsupported relationship resolution status: "
+                f"{self.resolution_status!r}"
+            )
+        if (self.resolution_status == "resolved") != (
+            self.target_entity_id is not None
+        ):
+            raise ValueError(
+                "Resolved relationships require a target; unresolved and "
+                "ambiguous relationships must not have one."
+            )
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-compatible representation of this relationship."""
@@ -207,6 +226,7 @@ def _make_entity(
     file_path: str,
     node: Node,
     attributes: dict[str, object],
+    occurrence_index: int,
 ) -> CodeEntity:
     location = _location(node)
     entity_id = _stable_id(
@@ -215,10 +235,7 @@ def _make_entity(
             file_path,
             entity_type,
             qualified_name,
-            location["start_line"],
-            location["start_column"],
-            location["end_line"],
-            location["end_column"],
+            occurrence_index,
         ],
     )
     return CodeEntity(
@@ -416,7 +433,10 @@ def extract_code_entities(
     imports remain unresolved unless their targets can be established safely;
     calls are conservatively left unresolved, and local inheritance edges are
     emitted only when a unique preceding class definition in the same scope
-    matches the base name.
+    matches the base name. Entity IDs use file path, type, qualified name, and
+    an occurrence index for duplicate identities. That index is assigned in
+    source traversal order, so inserting a preceding duplicate can change the
+    IDs of later duplicates.
     """
     if parse_result.language != "python":
         raise ValueError(
@@ -432,11 +452,33 @@ def extract_code_entities(
     if not module_qualified_name:
         module_qualified_name = module_name
 
-    module_entity = _make_entity(
+    identity_occurrences: dict[tuple[EntityType, str], int] = {}
+
+    def make_entity(
+        *,
+        entity_type: EntityType,
+        name: str,
+        qualified_name: str,
+        node: Node,
+        attributes: dict[str, object],
+    ) -> CodeEntity:
+        identity = (entity_type, qualified_name)
+        occurrence_index = identity_occurrences.get(identity, 0)
+        identity_occurrences[identity] = occurrence_index + 1
+        return _make_entity(
+            entity_type=entity_type,
+            name=name,
+            qualified_name=qualified_name,
+            file_path=normalized_path,
+            node=node,
+            attributes=attributes,
+            occurrence_index=occurrence_index,
+        )
+
+    module_entity = make_entity(
         entity_type="module",
         name=module_name,
         qualified_name=module_qualified_name,
-        file_path=normalized_path,
         node=root_node,
         attributes={"language": parse_result.language},
     )
@@ -453,7 +495,7 @@ def extract_code_entities(
         target_entity: CodeEntity | None,
         node: Node,
         attributes: dict[str, object],
-        resolution_status: Literal["resolved", "unresolved"],
+        resolution_status: ResolutionStatus,
     ) -> None:
         location = _location(node)
         relationship_id = _stable_id(
@@ -553,11 +595,10 @@ def extract_code_entities(
                 for base in bases
                 if (base_name := _base_name(base)) is not None
             ]
-            class_entity = _make_entity(
+            class_entity = make_entity(
                 entity_type="class",
                 name=name,
                 qualified_name=qualified_name,
-                file_path=normalized_path,
                 node=node,
                 attributes={
                     "parent_entity_id": scope.id,
@@ -606,11 +647,10 @@ def extract_code_entities(
             qualified_name = f"{scope.qualified_name}.{name}"
             parameters = _parameter_details(node.child_by_field_name("parameters"))
             is_async = any(child.type == "async" for child in node.children)
-            function_entity = _make_entity(
+            function_entity = make_entity(
                 entity_type=entity_type,
                 name=name,
                 qualified_name=qualified_name,
-                file_path=normalized_path,
                 node=node,
                 attributes={
                     "parent_entity_id": scope.id,
