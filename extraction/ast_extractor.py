@@ -346,6 +346,66 @@ def _base_name(node: Node) -> str | None:
     return None
 
 
+def _decorator_details(node: Node) -> list[dict[str, object]]:
+    decorators: list[dict[str, object]] = []
+    for decorator_node in node.named_children:
+        if decorator_node.type != "decorator":
+            continue
+
+        expression = next(iter(decorator_node.named_children), None)
+        if expression is None:
+            continue
+
+        callable_node = (
+            expression.child_by_field_name("function")
+            if expression.type == "call"
+            else expression
+        )
+        if callable_node is None:
+            continue
+
+        arguments: list[dict[str, object]] = []
+        argument_list = (
+            expression.child_by_field_name("arguments")
+            if expression.type == "call"
+            else None
+        )
+        if argument_list is not None:
+            for argument_node in argument_list.named_children:
+                argument: dict[str, object] = {
+                    "kind": "positional",
+                    "value": _node_string(argument_node),
+                    **_location(argument_node),
+                    **_encoded_source_range(_node_text(argument_node)),
+                }
+                if argument_node.type == "keyword_argument":
+                    name_node = argument_node.child_by_field_name("name")
+                    value_node = argument_node.child_by_field_name("value")
+                    argument = {
+                        "kind": "keyword",
+                        "name": (
+                            _node_string(name_node) if name_node is not None else None
+                        ),
+                        "value": (
+                            _node_string(value_node) if value_node is not None else ""
+                        ),
+                        **_location(argument_node),
+                        **_encoded_source_range(_node_text(argument_node)),
+                    }
+                arguments.append(argument)
+
+        decorators.append(
+            {
+                "name": _node_string(callable_node),
+                "uses_attribute": callable_node.type == "attribute",
+                "arguments": arguments,
+                **_location(decorator_node),
+                **_encoded_source_range(_node_text(decorator_node)),
+            }
+        )
+    return decorators
+
+
 def extract_code_entities(
     parse_result: ParseResult, file_path: str
 ) -> ExtractionResult:
@@ -463,8 +523,21 @@ def extract_code_entities(
                 "unresolved",
             )
 
-    def walk(node: Node, scope: CodeEntity) -> None:
+    def walk(
+        node: Node,
+        scope: CodeEntity,
+        decorators: list[dict[str, object]] | None = None,
+    ) -> None:
         if node.type == "ERROR" or node.is_missing:
+            return
+
+        if node.type == "decorated_definition":
+            decorator_details = _decorator_details(node)
+            for child in node.named_children:
+                if child.type == "decorator":
+                    walk(child, scope)
+                else:
+                    walk(child, scope, decorator_details)
             return
 
         if node.type == "class_definition":
@@ -490,6 +563,7 @@ def extract_code_entities(
                     "parent_entity_id": scope.id,
                     "parent_qualified_name": scope.qualified_name,
                     "base_names": base_names,
+                    "decorators": decorators or [],
                 },
             )
             entities.append(class_entity)
@@ -543,6 +617,15 @@ def extract_code_entities(
                     "parent_qualified_name": scope.qualified_name,
                     "parameters": parameters,
                     "is_async": is_async,
+                    "decorators": decorators or [],
+                    "is_pytest_fixture": any(
+                        decorator["name"] == "pytest.fixture"
+                        for decorator in decorators or []
+                    ),
+                    "is_parameterized_test": any(
+                        decorator["name"] == "pytest.mark.parametrize"
+                        for decorator in decorators or []
+                    ),
                 },
             )
             entities.append(function_entity)

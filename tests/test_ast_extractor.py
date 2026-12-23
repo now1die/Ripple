@@ -334,3 +334,163 @@ def test_relationship_ids_are_unique() -> None:
     relationship_ids = [relationship.id for relationship in result.relationships]
 
     assert len(relationship_ids) == len(set(relationship_ids))
+
+
+def test_function_without_decorators_has_empty_metadata() -> None:
+    function = _entities(_extract("def run():\n    pass\n"), "function")[0]
+
+    assert function.attributes["decorators"] == []
+    assert function.attributes["is_pytest_fixture"] is False
+    assert function.attributes["is_parameterized_test"] is False
+
+
+def test_extracts_simple_function_decorator_and_source_location() -> None:
+    function = _entities(_extract("@cached\ndef calculate():\n    pass\n"), "function")[0]
+    decorator = function.attributes["decorators"][0]
+
+    assert decorator["name"] == "cached"
+    assert decorator["uses_attribute"] is False
+    assert decorator["arguments"] == []
+    assert function.attributes["is_pytest_fixture"] is False
+    assert function.attributes["is_parameterized_test"] is False
+    assert (
+        decorator["start_line"],
+        decorator["start_column"],
+        decorator["end_line"],
+        decorator["end_column"],
+    ) == (0, 0, 0, 7)
+    assert base64.b64decode(decorator["source_range"]) == b"@cached"
+
+
+def test_recognizes_pytest_fixture_metadata() -> None:
+    function = _entities(
+        _extract("@pytest.fixture\ndef database():\n    pass\n"),
+        "function",
+    )[0]
+
+    assert function.attributes["is_pytest_fixture"] is True
+    assert function.attributes["is_parameterized_test"] is False
+    assert function.attributes["decorators"][0]["name"] == "pytest.fixture"
+
+
+def test_recognizes_pytest_parameterized_test_metadata() -> None:
+    function = _entities(
+        _extract(
+            '@pytest.mark.parametrize("value", [1, 2])\n'
+            "def test_value(value):\n"
+            "    pass\n"
+        ),
+        "function",
+    )[0]
+
+    assert function.attributes["is_parameterized_test"] is True
+    assert function.attributes["is_pytest_fixture"] is False
+    assert function.attributes["decorators"][0]["name"] == (
+        "pytest.mark.parametrize"
+    )
+
+
+def test_extracts_multiple_function_decorators_in_source_order() -> None:
+    function = _entities(
+        _extract("@first\n@pkg.second\ndef run():\n    pass\n"),
+        "function",
+    )[0]
+
+    assert [decorator["name"] for decorator in function.attributes["decorators"]] == [
+        "first",
+        "pkg.second",
+    ]
+    assert [decorator["uses_attribute"] for decorator in function.attributes["decorators"]] == [
+        False,
+        True,
+    ]
+
+
+def test_extracts_decorated_class() -> None:
+    class_entity = _entities(
+        _extract("@custom_decorator\nclass Example:\n    pass\n"),
+        "class",
+    )[0]
+
+    assert class_entity.attributes["decorators"][0]["name"] == "custom_decorator"
+    assert class_entity.attributes["decorators"][0]["uses_attribute"] is False
+
+
+def test_extracts_decorated_method() -> None:
+    method = _entities(
+        _extract(
+            "class Calculator:\n"
+            "    @staticmethod\n"
+            "    def calculate(value):\n"
+            "        return value\n"
+        ),
+        "method",
+    )[0]
+
+    assert method.attributes["decorators"][0]["name"] == "staticmethod"
+    assert method.attributes["decorators"][0]["uses_attribute"] is False
+
+
+def test_extracts_decorator_positional_and_keyword_arguments() -> None:
+    function = _entities(
+        _extract(
+            '@pytest.mark.parametrize("value", [1, 2], ids="pair")\n'
+            "def test_value(value):\n"
+            "    pass\n"
+        ),
+        "function",
+    )[0]
+    decorator = function.attributes["decorators"][0]
+
+    assert decorator["name"] == "pytest.mark.parametrize"
+    assert decorator["uses_attribute"] is True
+    arguments = decorator["arguments"]
+    assert [argument["kind"] for argument in arguments] == [
+        "positional",
+        "positional",
+        "keyword",
+    ]
+    assert [argument["value"] for argument in arguments] == [
+        '"value"',
+        "[1, 2]",
+        '"pair"',
+    ]
+    assert arguments[2]["name"] == "ids"
+    assert base64.b64decode(arguments[2]["source_range"]) == b'ids="pair"'
+    assert arguments[2]["start_line"] == 0
+
+
+def test_extracts_decorators_on_nested_functions() -> None:
+    result = _extract(
+        "def outer():\n"
+        "    @inner.decorator(3)\n"
+        "    def nested():\n"
+        "        pass\n"
+    )
+    nested = next(
+        function
+        for function in _entities(result, "function")
+        if function.name == "nested"
+    )
+
+    assert nested.attributes["parent_qualified_name"] == "src.example.outer"
+    assert nested.attributes["decorators"][0]["name"] == "inner.decorator"
+    assert nested.attributes["decorators"][0]["uses_attribute"] is True
+    assert nested.attributes["decorators"][0]["arguments"][0]["value"] == "3"
+
+
+def test_decorator_metadata_is_json_serializable_with_source_ranges() -> None:
+    result = _extract("@pytest.fixture(scope='session')\ndef database():\n    pass\n")
+    serialized = json.loads(json.dumps(result.to_dict()))
+    function = next(
+        entity for entity in serialized["entities"] if entity["type"] == "function"
+    )
+    decorator = function["attributes"]["decorators"][0]
+    argument = decorator["arguments"][0]
+
+    assert decorator["name"] == "pytest.fixture"
+    assert base64.b64decode(decorator["source_range"]) == (
+        b"@pytest.fixture(scope='session')"
+    )
+    assert base64.b64decode(argument["source_range"]) == b"scope='session'"
+    assert function["attributes"]["is_pytest_fixture"] is True
