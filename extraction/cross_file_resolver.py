@@ -1,0 +1,734 @@
+"""Resolve Python imports and calls across per-file extraction results."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import symtable
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+from typing import Iterable, Literal
+
+from extraction.ast_extractor import CodeEntity, ExtractionResult, Relationship
+
+
+_ImportKind = Literal["module", "symbol", "wildcard"]
+
+
+@dataclass(frozen=True)
+class _ModuleRecord:
+    entity: CodeEntity
+    result: ExtractionResult
+    file_path: str
+    module_path: str
+    import_name: str | None
+    symbols: dict[str, tuple[CodeEntity, ...]]
+
+
+@dataclass(frozen=True)
+class _ImportBinding:
+    scope_entity_id: str
+    local_name: str | None
+    kind: _ImportKind
+    bound_module_name: str | None
+    target_entity_id: str | None
+    relationship: Relationship
+
+
+@dataclass(frozen=True)
+class _ScopeLookup:
+    value: CodeEntity | _ImportBinding | None
+    blocked: bool
+
+
+def _normalize_file_path(file_path: str) -> str:
+    normalized = file_path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _module_path(file_path: str) -> str:
+    path = PurePosixPath(file_path)
+    if path.suffix.casefold() == ".py":
+        return path.with_suffix("").as_posix()
+    return path.as_posix()
+
+
+def _importable_module_name(
+    file_path: str,
+    python_files: set[str],
+) -> str | None:
+    path = PurePosixPath(file_path)
+    if path.suffix.casefold() != ".py":
+        return None
+
+    directories = list(path.parts[:-1])
+    if path.name.casefold() == "__init__.py":
+        module_parts = directories
+        package_directories = directories[:-1]
+    else:
+        module_parts = [*directories, path.stem]
+        package_directories = directories
+
+    for index in range(1, len(package_directories) + 1):
+        package_init = PurePosixPath(
+            *package_directories[:index], "__init__.py"
+        ).as_posix()
+        if package_init not in python_files:
+            return None
+
+    return ".".join(module_parts) or None
+
+
+class _ModuleIndex:
+    """Indexes extracted modules by repository path and importable name."""
+
+    def __init__(self, extraction_results: tuple[ExtractionResult, ...]) -> None:
+        module_inputs: list[tuple[CodeEntity, ExtractionResult, str]] = []
+        python_files: set[str] = set()
+        for result in extraction_results:
+            modules = [entity for entity in result.entities if entity.type == "module"]
+            if len(modules) != 1:
+                continue
+            module = modules[0]
+            file_path = _normalize_file_path(module.file_path)
+            module_inputs.append((module, result, file_path))
+            if PurePosixPath(file_path).suffix.casefold() == ".py":
+                python_files.add(file_path)
+
+        self.python_files = python_files
+        self.records: list[_ModuleRecord] = []
+        self.by_file_path: dict[str, list[_ModuleRecord]] = defaultdict(list)
+        self.by_module_path: dict[str, list[_ModuleRecord]] = defaultdict(list)
+        self.by_qualified_name: dict[str, list[_ModuleRecord]] = defaultdict(list)
+        self.by_import_name: dict[str, list[_ModuleRecord]] = defaultdict(list)
+        self.entities_by_id: dict[str, CodeEntity] = {}
+        self.scope_entities: dict[str, CodeEntity] = {}
+        self.definitions_by_parent: dict[tuple[str, str], list[CodeEntity]] = defaultdict(list)
+        self.scope_symbols: dict[str, dict[str, symtable.Symbol] | None] = {}
+
+        for module, result, file_path in module_inputs:
+            symbols: dict[str, list[CodeEntity]] = defaultdict(list)
+            for entity in result.entities:
+                self.entities_by_id[entity.id] = entity
+                if entity.type in {"class", "function", "method"}:
+                    self.scope_entities[entity.id] = entity
+                    parent_id = entity.attributes.get("parent_entity_id")
+                    if isinstance(parent_id, str):
+                        self.definitions_by_parent[(parent_id, entity.name)].append(entity)
+                    if (
+                        entity.type in {"class", "function"}
+                        and parent_id == module.id
+                    ):
+                        symbols[entity.name].append(entity)
+
+            self.scope_entities[module.id] = module
+            record = _ModuleRecord(
+                entity=module,
+                result=result,
+                file_path=file_path,
+                module_path=_module_path(file_path),
+                import_name=_importable_module_name(file_path, python_files),
+                symbols={name: tuple(items) for name, items in symbols.items()},
+            )
+            self.records.append(record)
+            self.by_file_path[file_path].append(record)
+            self.by_module_path[record.module_path].append(record)
+            self.by_qualified_name[module.qualified_name].append(record)
+            if record.import_name is not None:
+                self.by_import_name[record.import_name].append(record)
+                self.by_qualified_name[record.import_name].append(record)
+
+    @staticmethod
+    def _unique_record(records: Iterable[_ModuleRecord]) -> _ModuleRecord | None:
+        unique = {record.entity.id: record for record in records}
+        return next(iter(unique.values())) if len(unique) == 1 else None
+
+    def module_by_import_name(self, module_name: str | None) -> _ModuleRecord | None:
+        if not module_name:
+            return None
+        return self._unique_record(self.by_import_name.get(module_name, ()))
+
+    def module_by_file_path(self, file_path: str) -> _ModuleRecord | None:
+        return self._unique_record(
+            self.by_file_path.get(_normalize_file_path(file_path), ())
+        )
+
+    def module_symbol(
+        self, module: _ModuleRecord, symbol_name: str
+    ) -> CodeEntity | None:
+        candidates = module.symbols.get(symbol_name, ())
+        unique = {entity.id: entity for entity in candidates}
+        return next(iter(unique.values())) if len(unique) == 1 else None
+
+
+def _relationship_id(
+    relationship: Relationship,
+    target_entity_id: str | None,
+) -> str:
+    identity = [
+        relationship.type,
+        relationship.source_entity_id,
+        target_entity_id,
+        relationship.file_path,
+        {
+            "start_line": relationship.start_line,
+            "end_line": relationship.end_line,
+            "start_column": relationship.start_column,
+            "end_column": relationship.end_column,
+        },
+        relationship.attributes,
+    ]
+    encoded = json.dumps(
+        identity,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return f"relationship:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _with_resolution(
+    relationship: Relationship,
+    target_entity_id: str | None,
+) -> Relationship:
+    status: Literal["resolved", "unresolved"] = (
+        "resolved" if target_entity_id is not None else "unresolved"
+    )
+    if (
+        relationship.target_entity_id == target_entity_id
+        and relationship.resolution_status == status
+    ):
+        return relationship
+    return replace(
+        relationship,
+        id=_relationship_id(relationship, target_entity_id),
+        target_entity_id=target_entity_id,
+        resolution_status=status,
+    )
+
+
+def _package_context(
+    file_path: str, python_files: set[str]
+) -> tuple[str, ...] | None:
+    path = PurePosixPath(file_path)
+    if path.suffix.casefold() != ".py":
+        return None
+    package_parts = path.parts[:-1]
+    if not package_parts:
+        return None
+    for index in range(1, len(package_parts) + 1):
+        package_init = PurePosixPath(*package_parts[:index], "__init__.py").as_posix()
+        if package_init not in python_files:
+            return None
+    return package_parts
+
+
+def _resolved_import_module(
+    relationship: Relationship, index: _ModuleIndex
+) -> str | None:
+    attributes = relationship.attributes
+    imported_module_value = attributes.get("imported_module")
+    imported_module = (
+        imported_module_value if isinstance(imported_module_value, str) else None
+    )
+
+    relative_level = attributes.get("relative_level", 0)
+    if not isinstance(relative_level, int) or relative_level <= 0:
+        return imported_module or None
+
+    context = _package_context(relationship.file_path, index.python_files)
+    if context is None or relative_level > len(context):
+        return None
+
+    package_prefix = context[: len(context) - relative_level + 1]
+    module_parts = imported_module.split(".") if imported_module else []
+    return ".".join((*package_prefix, *module_parts)) or None
+
+
+def _resolve_import_target(
+    relationship: Relationship,
+    index: _ModuleIndex,
+) -> tuple[CodeEntity | None, str | None]:
+    attributes = relationship.attributes
+    module_name = _resolved_import_module(relationship, index)
+    module = index.module_by_import_name(module_name)
+    imported_symbol = attributes.get("imported_symbol")
+
+    if imported_symbol is None:
+        return (module.entity, module_name) if module is not None else (None, module_name)
+    if not isinstance(imported_symbol, str) or imported_symbol == "*" or module is None:
+        return None, module_name
+
+    if imported_symbol in module.symbols:
+        return index.module_symbol(module, imported_symbol), module_name
+
+    submodule_name = (
+        f"{module_name}.{imported_symbol}" if module_name else imported_symbol
+    )
+    submodule = index.module_by_import_name(submodule_name)
+    if submodule is None:
+        return None, module_name
+    return submodule.entity, module_name
+
+
+def _binding_for_import(
+    relationship: Relationship,
+    target: CodeEntity | None,
+    resolved_module_name: str | None,
+    index: _ModuleIndex,
+) -> _ImportBinding:
+    attributes = relationship.attributes
+    imported_module = attributes.get("imported_module")
+    imported_symbol = attributes.get("imported_symbol")
+    alias = attributes.get("alias")
+    alias_name = alias if isinstance(alias, str) else None
+
+    if imported_symbol is None:
+        module_name = imported_module if isinstance(imported_module, str) else None
+        local_name = alias_name or (module_name.split(".")[0] if module_name else None)
+        bound_module_name = (
+            module_name
+            if alias_name
+            else (module_name.split(".")[0] if module_name else None)
+        )
+        return _ImportBinding(
+            scope_entity_id=relationship.source_entity_id,
+            local_name=local_name,
+            kind="module",
+            bound_module_name=bound_module_name,
+            target_entity_id=target.id if target is not None else None,
+            relationship=relationship,
+        )
+
+    if imported_symbol == "*":
+        return _ImportBinding(
+            scope_entity_id=relationship.source_entity_id,
+            local_name=None,
+            kind="wildcard",
+            bound_module_name=resolved_module_name,
+            target_entity_id=None,
+            relationship=relationship,
+        )
+
+    symbol_name = imported_symbol if isinstance(imported_symbol, str) else None
+    local_name = alias_name or (symbol_name.split(".")[0] if symbol_name else None)
+    target_module_name = resolved_module_name
+    kind: _ImportKind = "symbol"
+    if target is not None and target.type == "module":
+        target_module = next(
+            (record for record in index.records if record.entity.id == target.id),
+            None,
+        )
+        if target_module is not None:
+            kind = "module"
+            target_module_name = target_module.import_name
+
+    return _ImportBinding(
+        scope_entity_id=relationship.source_entity_id,
+        local_name=local_name,
+        kind=kind,
+        bound_module_name=target_module_name,
+        target_entity_id=target.id if target is not None else None,
+        relationship=relationship,
+    )
+
+
+def _prepare_import_resolutions(
+    extraction_results: tuple[ExtractionResult, ...],
+    index: _ModuleIndex,
+) -> tuple[dict[int, str | None], list[_ImportBinding]]:
+    targets: dict[int, str | None] = {}
+    bindings: list[_ImportBinding] = []
+    for result in extraction_results:
+        for relationship in result.relationships:
+            if relationship.type != "IMPORTS":
+                continue
+            target, module_name = _resolve_import_target(relationship, index)
+            targets[id(relationship)] = target.id if target is not None else None
+            bindings.append(
+                _binding_for_import(relationship, target, module_name, index)
+            )
+    return targets, bindings
+
+
+def _scope_symbol_table(entity: CodeEntity) -> dict[str, symtable.Symbol] | None:
+    try:
+        source = entity.source_range.decode("utf-8")
+        root_table = symtable.symtable(source, entity.file_path, "exec")
+    except (SyntaxError, UnicodeError, ValueError):
+        return None
+
+    if entity.type == "module":
+        scope_table = root_table
+    else:
+        candidates = [
+            child
+            for child in root_table.get_children()
+            if child.get_name() == entity.name and child.get_lineno() == 1
+        ]
+        if len(candidates) != 1:
+            return None
+        scope_table = candidates[0]
+
+    return {
+        name: scope_table.lookup(name)
+        for name in scope_table.get_identifiers()
+    }
+
+
+def _scope_chain(
+    scope_entity_id: str,
+    entities_by_id: dict[str, CodeEntity],
+) -> list[str]:
+    chain: list[str] = []
+    current_id: str | None = scope_entity_id
+    visited: set[str] = set()
+    while current_id is not None and current_id not in visited:
+        visited.add(current_id)
+        current = entities_by_id.get(current_id)
+        if current is None:
+            break
+        chain.append(current_id)
+
+        parent_id = current.attributes.get("parent_entity_id")
+        if not isinstance(parent_id, str):
+            break
+        parent = entities_by_id.get(parent_id)
+        if (
+            parent is not None
+            and parent.type == "class"
+            and current.type in {"class", "function", "method"}
+        ):
+            parent_id = parent.attributes.get("parent_entity_id")
+            if not isinstance(parent_id, str):
+                break
+        current_id = parent_id
+    return chain
+
+
+def _position_precedes_or_matches(
+    relationship: Relationship,
+    call: Relationship,
+) -> bool:
+    return (relationship.start_line, relationship.start_column) <= (
+        call.start_line,
+        call.start_column,
+    )
+
+
+def _visible_import(
+    bindings: list[_ImportBinding],
+    call: Relationship,
+) -> _ImportBinding | None:
+    eligible = [
+        binding
+        for binding in bindings
+        if _position_precedes_or_matches(binding.relationship, call)
+    ]
+    if not eligible:
+        return None
+    latest_position = max(
+        (binding.relationship.start_line, binding.relationship.start_column)
+        for binding in eligible
+    )
+    latest = [
+        binding
+        for binding in eligible
+        if (binding.relationship.start_line, binding.relationship.start_column)
+        == latest_position
+    ]
+    identities = {
+        (
+            binding.kind,
+            binding.bound_module_name,
+            binding.target_entity_id,
+        )
+        for binding in latest
+    }
+    return latest[0] if len(identities) == 1 else None
+
+
+def _visible_definition(
+    definitions: list[CodeEntity],
+    call: Relationship,
+) -> CodeEntity | None:
+    eligible = [
+        entity
+        for entity in definitions
+        if (entity.start_line, entity.start_column)
+        <= (call.start_line, call.start_column)
+    ]
+    if not eligible:
+        return None
+    latest_position = max(
+        (entity.start_line, entity.start_column) for entity in eligible
+    )
+    latest = [
+        entity
+        for entity in eligible
+        if (entity.start_line, entity.start_column) == latest_position
+    ]
+    unique = {entity.id: entity for entity in latest}
+    return next(iter(unique.values())) if len(unique) == 1 else None
+
+
+def _lookup_name(
+    name: str,
+    call: Relationship,
+    index: _ModuleIndex,
+    bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
+    wildcard_scopes: set[str],
+) -> _ScopeLookup:
+    for scope_id in _scope_chain(call.source_entity_id, index.entities_by_id):
+        symbols = index.scope_symbols.get(scope_id)
+        if symbols is None:
+            return _ScopeLookup(None, True)
+
+        symbol = symbols.get(name)
+        scope_entity = index.entities_by_id[scope_id]
+        if (
+            symbol is not None
+            and scope_entity.type != "module"
+            and (symbol.is_global() or symbol.is_free())
+        ):
+            continue
+
+        imports = bindings_by_scope.get((scope_id, name), [])
+        if symbol is not None and symbol.is_parameter():
+            return _ScopeLookup(None, True)
+        if symbol is not None and symbol.is_imported():
+            if symbol.is_assigned():
+                return _ScopeLookup(None, True)
+            binding = _visible_import(imports, call)
+            return _ScopeLookup(binding, True)
+
+        definitions = index.definitions_by_parent.get((scope_id, name), [])
+        if symbol is not None and symbol.is_namespace():
+            if imports:
+                return _ScopeLookup(None, True)
+            return _ScopeLookup(_visible_definition(definitions, call), True)
+        if symbol is not None and symbol.is_local():
+            return _ScopeLookup(None, True)
+        if imports:
+            return _ScopeLookup(_visible_import(imports, call), True)
+        if definitions:
+            return _ScopeLookup(_visible_definition(definitions, call), True)
+        if scope_id in wildcard_scopes:
+            return _ScopeLookup(None, True)
+
+    return _ScopeLookup(None, False)
+
+
+def _method_receiver_target(
+    call: Relationship,
+    callable_name: str,
+    index: _ModuleIndex,
+) -> CodeEntity | None:
+    parts = callable_name.split(".")
+    if len(parts) != 2 or not all(part.isidentifier() for part in parts):
+        return None
+    receiver_name, method_name = parts
+    current_id: str | None = call.source_entity_id
+    visited: set[str] = set()
+
+    while current_id is not None and current_id not in visited:
+        visited.add(current_id)
+        current = index.entities_by_id.get(current_id)
+        if current is None:
+            return None
+        symbols = index.scope_symbols.get(current_id)
+        if symbols is None:
+            return None
+        receiver_symbol = symbols.get(receiver_name)
+
+        if current.type == "method":
+            parameters = current.attributes.get("parameters", [])
+            first_parameter = (
+                parameters[0].get("name")
+                if isinstance(parameters, list)
+                and parameters
+                and isinstance(parameters[0], dict)
+                else None
+            )
+            if (
+                first_parameter != receiver_name
+                or receiver_symbol is None
+                or not receiver_symbol.is_parameter()
+                or receiver_symbol.is_assigned()
+            ):
+                return None
+            class_id = current.attributes.get("parent_entity_id")
+            if not isinstance(class_id, str):
+                return None
+            methods = [
+                entity
+                for entity in index.definitions_by_parent.get(
+                    (class_id, method_name), []
+                )
+                if entity.type == "method"
+            ]
+            unique = {entity.id: entity for entity in methods}
+            return next(iter(unique.values())) if len(unique) == 1 else None
+
+        if receiver_symbol is not None:
+            if receiver_symbol.is_free():
+                pass
+            else:
+                return None
+
+        parent_id = current.attributes.get("parent_entity_id")
+        current_id = parent_id if isinstance(parent_id, str) else None
+    return None
+
+
+def _resolve_module_attribute_call(
+    call: Relationship,
+    callable_name: str,
+    index: _ModuleIndex,
+    bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
+    wildcard_scopes: set[str],
+) -> CodeEntity | None:
+    parts = callable_name.split(".")
+    if len(parts) < 2 or not all(part.isidentifier() for part in parts):
+        return None
+
+    lookup = _lookup_name(parts[0], call, index, bindings_by_scope, wildcard_scopes)
+    if not isinstance(lookup.value, _ImportBinding):
+        return None
+    binding = lookup.value
+    if binding.kind != "module" or binding.bound_module_name is None:
+        return None
+
+    module_parts = binding.bound_module_name.split(".") + parts[1:]
+    if len(module_parts) < 2:
+        return None
+    module_name = ".".join(module_parts[:-1])
+    module = index.module_by_import_name(module_name)
+    if module is None:
+        return None
+
+    symbol_name = module_parts[-1]
+    if symbol_name in module.symbols:
+        return index.module_symbol(module, symbol_name)
+    submodule = index.module_by_import_name(f"{module_name}.{symbol_name}")
+    return submodule.entity if submodule is not None else None
+
+
+def _resolve_call_target(
+    call: Relationship,
+    index: _ModuleIndex,
+    bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
+    wildcard_scopes: set[str],
+) -> str | None:
+    attributes = call.attributes
+    callable_name = attributes.get("callable_name")
+    call_category = attributes.get("call_category")
+    if not isinstance(callable_name, str) or call_category == "dynamic":
+        return None
+    if callable_name in {"__import__", "importlib.import_module"}:
+        return None
+
+    if "." in callable_name:
+        target = _resolve_module_attribute_call(
+            call,
+            callable_name,
+            index,
+            bindings_by_scope,
+            wildcard_scopes,
+        )
+        if target is None:
+            target = _method_receiver_target(call, callable_name, index)
+        return target.id if target is not None else None
+
+    lookup = _lookup_name(
+        callable_name,
+        call,
+        index,
+        bindings_by_scope,
+        wildcard_scopes,
+    )
+    if isinstance(lookup.value, CodeEntity):
+        return lookup.value.id
+    if isinstance(lookup.value, _ImportBinding):
+        return lookup.value.target_entity_id
+    return None
+
+
+def _prepare_call_resolutions(
+    extraction_results: tuple[ExtractionResult, ...],
+    index: _ModuleIndex,
+    bindings: list[_ImportBinding],
+) -> dict[int, str | None]:
+    bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]] = defaultdict(list)
+    wildcard_scopes: set[str] = set()
+    for binding in bindings:
+        if binding.kind == "wildcard":
+            wildcard_scopes.add(binding.scope_entity_id)
+        elif binding.local_name is not None:
+            bindings_by_scope[(binding.scope_entity_id, binding.local_name)].append(
+                binding
+            )
+
+    for entity_id, entity in index.scope_entities.items():
+        index.scope_symbols[entity_id] = _scope_symbol_table(entity)
+
+    targets: dict[int, str | None] = {}
+    for result in extraction_results:
+        for relationship in result.relationships:
+            if relationship.type == "CALLS":
+                targets[id(relationship)] = _resolve_call_target(
+                    relationship,
+                    index,
+                    bindings_by_scope,
+                    wildcard_scopes,
+                )
+    return targets
+
+
+def resolve_cross_file_relationships(
+    extraction_results: Iterable[ExtractionResult],
+) -> tuple[ExtractionResult, ...]:
+    """Resolve unambiguous Python imports and calls across extraction results.
+
+    The returned tuple has the same order and entities as the input. Import and
+    call targets are resolved only when a unique repository-local target can be
+    established. Other relationship types and their IDs are preserved.
+    """
+    results = tuple(extraction_results)
+    index = _ModuleIndex(results)
+    import_targets, import_bindings = _prepare_import_resolutions(results, index)
+    call_targets = _prepare_call_resolutions(results, index, import_bindings)
+    valid_entity_ids = set(index.entities_by_id)
+    updated_results: list[ExtractionResult] = []
+
+    for result in results:
+        updated_relationships: list[Relationship] = []
+        seen_ids: set[str] = set()
+        for relationship in result.relationships:
+            if relationship.type == "IMPORTS":
+                target_entity_id = import_targets.get(id(relationship))
+                updated = _with_resolution(relationship, target_entity_id)
+            elif relationship.type == "CALLS":
+                target_entity_id = call_targets.get(id(relationship))
+                updated = _with_resolution(relationship, target_entity_id)
+            elif (
+                relationship.resolution_status == "resolved"
+                and relationship.target_entity_id not in valid_entity_ids
+            ):
+                updated = _with_resolution(relationship, None)
+            elif relationship.resolution_status == "unresolved":
+                updated = _with_resolution(relationship, None)
+            else:
+                updated = relationship
+
+            if updated.id not in seen_ids:
+                seen_ids.add(updated.id)
+                updated_relationships.append(updated)
+        updated_results.append(
+            replace(result, relationships=tuple(updated_relationships))
+        )
+
+    return tuple(updated_results)
