@@ -388,6 +388,54 @@ def test_resolves_local_function_definition(tmp_path: Path) -> None:
     ).id
 
 
+def test_module_function_call_is_ambiguous_after_later_definition_rebinds_name(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "def target():\n"
+                "    return 'first'\n"
+                "def invoke():\n"
+                "    target()\n"
+                "def target():\n"
+                "    return 'second'\n"
+                "invoke()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="target")
+
+    assert call.target_entity_id is None
+    assert call.resolution_status == "ambiguous"
+
+
+def test_function_call_is_ambiguous_after_later_import_rebinds_name(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "first.py": "def work():\n    return 'first'\n",
+            "main.py": (
+                "from first import work\n"
+                "def invoke():\n"
+                "    work()\n"
+                "from second import work\n"
+                "invoke()\n"
+            ),
+            "second.py": "def work():\n    return 'second'\n",
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="work")
+
+    assert call.target_entity_id is None
+    assert call.resolution_status == "ambiguous"
+
+
 def test_local_function_definition_shadows_imported_function(tmp_path: Path) -> None:
     results = _resolve(
         tmp_path,
@@ -500,6 +548,31 @@ def test_resolves_self_method_but_not_arbitrary_attribute_call(
     assert calls["self.helper()"].target_entity_id == helper.id
     assert calls["self.helper()"].resolution_status == "resolved"
     assert calls["obj.helper()"].target_entity_id is None
+
+
+def test_staticmethod_receiver_name_does_not_resolve_to_class_method(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Service:\n"
+                "    def helper(self):\n"
+                "        pass\n"
+                "    @staticmethod\n"
+                "    def run(self):\n"
+                "        self.helper()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="self.helper"
+    )
+
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
 
 
 def test_external_missing_wildcard_and_dynamic_imports_remain_unresolved(

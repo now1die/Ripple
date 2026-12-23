@@ -486,14 +486,32 @@ def _position_precedes_or_matches(
 def _visible_import(
     bindings: list[_ImportBinding],
     call: Relationship,
+    *,
+    include_future_bindings: bool = False,
 ) -> tuple[_ImportBinding | None, bool]:
-    eligible = [
-        binding
-        for binding in bindings
-        if _position_precedes_or_matches(binding.relationship, call)
-    ]
+    eligible = (
+        bindings
+        if include_future_bindings
+        else [
+            binding
+            for binding in bindings
+            if _position_precedes_or_matches(binding.relationship, call)
+        ]
+    )
     if not eligible:
         return None, False
+    if include_future_bindings:
+        identities = {
+            (
+                binding.kind,
+                binding.bound_module_name,
+                binding.target_entity_id,
+                binding.resolution_status,
+            )
+            for binding in eligible
+        }
+        return (eligible[0], False) if len(identities) == 1 else (None, True)
+
     latest_position = max(
         (binding.relationship.start_line, binding.relationship.start_column)
         for binding in eligible
@@ -519,15 +537,27 @@ def _visible_import(
 def _visible_definition(
     definitions: list[CodeEntity],
     call: Relationship,
-) -> CodeEntity | None:
-    eligible = [
-        entity
-        for entity in definitions
-        if (entity.start_line, entity.start_column)
-        <= (call.start_line, call.start_column)
-    ]
+    *,
+    include_future_definitions: bool = False,
+) -> tuple[CodeEntity | None, bool]:
+    eligible = (
+        definitions
+        if include_future_definitions
+        else [
+            entity
+            for entity in definitions
+            if (entity.start_line, entity.start_column)
+            <= (call.start_line, call.start_column)
+        ]
+    )
     if not eligible:
-        return None
+        return None, False
+    if include_future_definitions:
+        unique = {entity.id: entity for entity in eligible}
+        if len(unique) > 1:
+            return None, True
+        return next(iter(unique.values())), False
+
     latest_position = max(
         (entity.start_line, entity.start_column) for entity in eligible
     )
@@ -537,7 +567,7 @@ def _visible_definition(
         if (entity.start_line, entity.start_column) == latest_position
     ]
     unique = {entity.id: entity for entity in latest}
-    return next(iter(unique.values())) if len(unique) == 1 else None
+    return (next(iter(unique.values())), False) if len(unique) == 1 else (None, False)
 
 
 def _lookup_name(
@@ -547,13 +577,23 @@ def _lookup_name(
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
 ) -> _ScopeLookup:
-    for scope_id in _scope_chain(call.source_entity_id, index.entities_by_id):
+    scope_chain = _scope_chain(call.source_entity_id, index.entities_by_id)
+    has_deferred_scope = any(
+        index.entities_by_id[scope_id].type in {"function", "method"}
+        for scope_id in scope_chain
+        if scope_id in index.entities_by_id
+    )
+
+    for scope_id in scope_chain:
         symbols = index.scope_symbols.get(scope_id)
         if symbols is None:
             return _ScopeLookup(None, True)
 
         symbol = symbols.get(name)
         scope_entity = index.entities_by_id[scope_id]
+        include_future_bindings = (
+            scope_entity.type == "module" and has_deferred_scope
+        )
         if (
             symbol is not None
             and scope_entity.type != "module"
@@ -567,21 +607,39 @@ def _lookup_name(
         if symbol is not None and symbol.is_imported():
             if symbol.is_assigned():
                 return _ScopeLookup(None, True)
-            binding, ambiguous = _visible_import(imports, call)
+            binding, ambiguous = _visible_import(
+                imports,
+                call,
+                include_future_bindings=include_future_bindings,
+            )
             return _ScopeLookup(binding, True, ambiguous)
 
         definitions = index.definitions_by_parent.get((scope_id, name), [])
         if symbol is not None and symbol.is_namespace():
             if imports:
                 return _ScopeLookup(None, True)
-            return _ScopeLookup(_visible_definition(definitions, call), True)
+            definition, ambiguous = _visible_definition(
+                definitions,
+                call,
+                include_future_definitions=include_future_bindings,
+            )
+            return _ScopeLookup(definition, True, ambiguous)
         if symbol is not None and symbol.is_local():
             return _ScopeLookup(None, True)
         if imports:
-            binding, ambiguous = _visible_import(imports, call)
+            binding, ambiguous = _visible_import(
+                imports,
+                call,
+                include_future_bindings=include_future_bindings,
+            )
             return _ScopeLookup(binding, True, ambiguous)
         if definitions:
-            return _ScopeLookup(_visible_definition(definitions, call), True)
+            definition, ambiguous = _visible_definition(
+                definitions,
+                call,
+                include_future_definitions=include_future_bindings,
+            )
+            return _ScopeLookup(definition, True, ambiguous)
         if scope_id in wildcard_scopes:
             return _ScopeLookup(None, True)
 
@@ -611,6 +669,14 @@ def _method_receiver_target(
         receiver_symbol = symbols.get(receiver_name)
 
         if current.type == "method":
+            decorators = current.attributes.get("decorators", [])
+            if isinstance(decorators, list) and any(
+                isinstance(decorator, dict)
+                and decorator.get("name") == "staticmethod"
+                for decorator in decorators
+            ):
+                return None, False
+
             parameters = current.attributes.get("parameters", [])
             first_parameter = (
                 parameters[0].get("name")
