@@ -1,0 +1,658 @@
+"""Tests for repository-level Python import and call resolution."""
+
+import json
+from pathlib import Path, PurePosixPath
+
+from extraction.ast_extractor import ExtractionResult, extract_code_entities
+from extraction.cross_file_resolver import resolve_cross_file_relationships
+from ingestion.parser import parse_source
+
+
+def _extract_repository(
+    root: Path,
+    files: dict[str, str],
+) -> tuple[ExtractionResult, ...]:
+    results = []
+    for relative_path, source in sorted(files.items()):
+        file_path = root.joinpath(*PurePosixPath(relative_path).parts)
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_bytes(source.encode("utf-8"))
+        results.append(
+            extract_code_entities(
+                parse_source(file_path.read_bytes()),
+                relative_path,
+            )
+        )
+    return tuple(results)
+
+
+def _resolve(
+    root: Path,
+    files: dict[str, str],
+) -> tuple[ExtractionResult, ...]:
+    return resolve_cross_file_relationships(_extract_repository(root, files))
+
+
+def _result_for(
+    results: tuple[ExtractionResult, ...], file_path: str
+) -> ExtractionResult:
+    return next(
+        result
+        for result in results
+        if result.entities[0].file_path == file_path
+    )
+
+
+def _module(results: tuple[ExtractionResult, ...], file_path: str):
+    result = _result_for(results, file_path)
+    return next(entity for entity in result.entities if entity.type == "module")
+
+
+def _entity(
+    results: tuple[ExtractionResult, ...],
+    file_path: str,
+    entity_type: str,
+    name: str,
+):
+    result = _result_for(results, file_path)
+    return next(
+        entity
+        for entity in result.entities
+        if entity.type == entity_type and entity.name == name
+    )
+
+
+def _relationships(
+    results: tuple[ExtractionResult, ...],
+    file_path: str,
+    relationship_type: str,
+):
+    return [
+        relationship
+        for relationship in _result_for(results, file_path).relationships
+        if relationship.type == relationship_type
+    ]
+
+
+def _relationship_for(
+    results: tuple[ExtractionResult, ...],
+    file_path: str,
+    relationship_type: str,
+    **attributes: object,
+):
+    return next(
+        relationship
+        for relationship in _relationships(results, file_path, relationship_type)
+        if all(relationship.attributes.get(key) == value for key, value in attributes.items())
+    )
+
+
+def test_resolves_direct_module_import(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def calculate():\n    return 1\n",
+            "main.py": "import helpers\nhelpers.calculate()\n",
+        },
+    )
+
+    imported_module = _relationship_for(
+        results,
+        "main.py",
+        "IMPORTS",
+        imported_module="helpers",
+    )
+    assert imported_module.target_entity_id == _module(results, "helpers.py").id
+    assert imported_module.resolution_status == "resolved"
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="helpers.calculate"
+    )
+    assert call.target_entity_id == _entity(
+        results, "helpers.py", "function", "calculate"
+    ).id
+
+
+def test_resolves_aliased_module_import_and_module_qualified_call(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def calculate_total(price, tax):\n    return price + tax\n",
+            "main.py": "import helpers as h\nresult = h.calculate_total(100, 10)\n",
+        },
+    )
+
+    module_import = _relationship_for(
+        results,
+        "main.py",
+        "IMPORTS",
+        alias="h",
+    )
+    call = _relationship_for(
+        results,
+        "main.py",
+        "CALLS",
+        callable_name="h.calculate_total",
+    )
+    target = _entity(results, "helpers.py", "function", "calculate_total")
+    assert module_import.target_entity_id == _module(results, "helpers.py").id
+    assert module_import.attributes["alias"] == "h"
+    assert call.target_entity_id == target.id
+    assert call.resolution_status == "resolved"
+
+
+def test_resolves_nested_module_import(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "import services.calculator\n"
+                "services.calculator.add(1, 2)\n"
+            ),
+            "services/__init__.py": "",
+            "services/calculator.py": "def add(a, b):\n    return a + b\n",
+        },
+    )
+
+    module_import = _relationship_for(
+        results,
+        "main.py",
+        "IMPORTS",
+        imported_module="services.calculator",
+    )
+    call = _relationship_for(
+        results,
+        "main.py",
+        "CALLS",
+        callable_name="services.calculator.add",
+    )
+    assert module_import.target_entity_id == _module(
+        results, "services/calculator.py"
+    ).id
+    assert call.target_entity_id == _entity(
+        results, "services/calculator.py", "function", "add"
+    ).id
+
+
+def test_resolves_function_and_class_symbol_imports(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "shapes.py": (
+                "class Square:\n"
+                "    pass\n"
+                "\n"
+                "def area():\n"
+                "    return 1\n"
+            ),
+            "main.py": (
+                "from shapes import Square, area\n"
+                "square = Square()\n"
+                "area()\n"
+            ),
+        },
+    )
+
+    square_import = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="Square"
+    )
+    area_import = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="area"
+    )
+    square_call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="Square"
+    )
+    area_call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="area"
+    )
+    assert square_import.target_entity_id == _entity(
+        results, "shapes.py", "class", "Square"
+    ).id
+    assert area_import.target_entity_id == _entity(
+        results, "shapes.py", "function", "area"
+    ).id
+    assert square_call.target_entity_id == square_import.target_entity_id
+    assert area_call.target_entity_id == area_import.target_entity_id
+
+
+def test_resolves_aliased_function_import_and_call(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def calculate(value):\n    return value\n",
+            "main.py": (
+                "from helpers import calculate as calc\n"
+                "calc(5)\n"
+            ),
+        },
+    )
+
+    imported = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="calculate"
+    )
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="calc")
+    target = _entity(results, "helpers.py", "function", "calculate")
+    assert imported.attributes["alias"] == "calc"
+    assert imported.target_entity_id == target.id
+    assert call.target_entity_id == target.id
+
+
+def test_resolves_multiple_symbols_imported_from_one_module(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": (
+                "def first():\n    pass\n"
+                "def second():\n    pass\n"
+            ),
+            "main.py": (
+                "from helpers import first, second as other\n"
+                "first()\n"
+                "other()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["first"].target_entity_id == _entity(
+        results, "helpers.py", "function", "first"
+    ).id
+    assert calls["other"].target_entity_id == _entity(
+        results, "helpers.py", "function", "second"
+    ).id
+
+
+def test_resolves_package_import(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": "from services.calculator import add\nadd(1, 2)\n",
+            "services/__init__.py": "",
+            "services/calculator.py": "def add(left, right):\n    return left + right\n",
+        },
+    )
+
+    imported = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="add"
+    )
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="add")
+    target = _entity(results, "services/calculator.py", "function", "add")
+    assert imported.target_entity_id == target.id
+    assert call.target_entity_id == target.id
+
+
+def test_resolves_single_dot_and_parent_package_relative_imports(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/common.py": "def utility():\n    return 1\n",
+            "pkg/helpers.py": "def local_helper():\n    return 2\n",
+            "pkg/sub/__init__.py": "",
+            "pkg/sub/client.py": (
+                "from . import sibling\n"
+                "from ..common import utility\n"
+                "sibling()\n"
+                "utility()\n"
+            ),
+            "pkg/sub/sibling.py": "def sibling():\n    return 3\n",
+        },
+    )
+
+    sibling_import = _relationship_for(
+        results,
+        "pkg/sub/client.py",
+        "IMPORTS",
+        imported_symbol="sibling",
+    )
+    utility_import = _relationship_for(
+        results,
+        "pkg/sub/client.py",
+        "IMPORTS",
+        imported_symbol="utility",
+    )
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "pkg/sub/client.py", "CALLS")
+    }
+    assert sibling_import.attributes["relative_level"] == 1
+    assert sibling_import.target_entity_id == _module(
+        results, "pkg/sub/sibling.py"
+    ).id
+    assert utility_import.attributes["relative_level"] == 2
+    assert utility_import.target_entity_id == _entity(
+        results, "pkg/common.py", "function", "utility"
+    ).id
+    assert calls["sibling"].target_entity_id == sibling_import.target_entity_id
+    assert calls["utility"].target_entity_id == utility_import.target_entity_id
+
+
+def test_leaves_relative_import_unresolved_without_package_context(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "app/main.py": "from .helpers import work\nwork()\n",
+            "app/helpers.py": "def work():\n    pass\n",
+        },
+    )
+
+    imported = _relationship_for(
+        results, "app/main.py", "IMPORTS", imported_symbol="work"
+    )
+    call = _relationship_for(results, "app/main.py", "CALLS", callable_name="work")
+    assert imported.target_entity_id is None
+    assert imported.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+
+
+def test_duplicate_function_names_in_other_modules_resolve_by_import_path(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "first.py": "def process():\n    return 'first'\n",
+            "main.py": "from first import process\nprocess()\n",
+            "second.py": "def process():\n    return 'second'\n",
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="process")
+    assert call.target_entity_id == _entity(
+        results, "first.py", "function", "process"
+    ).id
+    assert call.target_entity_id != _entity(
+        results, "second.py", "function", "process"
+    ).id
+
+
+def test_resolves_local_function_definition(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": "def helper():\n    pass\nhelper()\n",
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="helper")
+    assert call.target_entity_id == _entity(
+        results, "main.py", "function", "helper"
+    ).id
+
+
+def test_local_function_definition_shadows_imported_function(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def process():\n    return 'external'\n",
+            "main.py": (
+                "from helpers import process\n"
+                "def run():\n"
+                "    def process():\n"
+                "        return 'local'\n"
+                "    process()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="process")
+    assert call.target_entity_id == _entity(
+        results, "main.py", "function", "process"
+    ).id
+    assert call.target_entity_id != _entity(
+        results, "helpers.py", "function", "process"
+    ).id
+
+
+def test_local_variable_shadows_imported_function(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def process():\n    pass\n",
+            "main.py": (
+                "from helpers import process\n"
+                "def run():\n"
+                "    process = object\n"
+                "    process()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="process")
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+
+
+def test_parameter_shadows_imported_function(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def process():\n    pass\n",
+            "main.py": (
+                "from helpers import process\n"
+                "def run(process):\n"
+                "    process()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="process")
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+
+
+def test_nested_function_can_resolve_imported_function(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": "def process():\n    pass\n",
+            "main.py": (
+                "from helpers import process\n"
+                "def outer():\n"
+                "    def inner():\n"
+                "        process()\n"
+                "    inner()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    target = _entity(results, "helpers.py", "function", "process").id
+    assert calls["process"].target_entity_id == target
+    assert calls["inner"].target_entity_id == _entity(
+        results, "main.py", "function", "inner"
+    ).id
+
+
+def test_resolves_self_method_but_not_arbitrary_attribute_call(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Worker:\n"
+                "    def helper(self):\n"
+                "        pass\n"
+                "    def run(self, obj):\n"
+                "        self.helper()\n"
+                "        obj.helper()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["call_expression"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    helper = _entity(results, "main.py", "method", "helper")
+    assert calls["self.helper()"].target_entity_id == helper.id
+    assert calls["self.helper()"].resolution_status == "resolved"
+    assert calls["obj.helper()"].target_entity_id is None
+
+
+def test_external_missing_wildcard_and_dynamic_imports_remain_unresolved(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "import requests\n"
+                "from missing_package import work\n"
+                "from helpers import *\n"
+                "requests.get('/')\n"
+                "work()\n"
+                "provided()\n"
+                "__import__('helpers')\n"
+                "factory()()\n"
+            ),
+            "helpers.py": "def provided():\n    pass\n",
+        },
+    )
+
+    imports = _relationships(results, "main.py", "IMPORTS")
+    assert all(relationship.target_entity_id is None for relationship in imports)
+    calls = _relationships(results, "main.py", "CALLS")
+    assert calls
+    assert all(relationship.target_entity_id is None for relationship in calls)
+    assert all(relationship.resolution_status == "unresolved" for relationship in calls)
+
+
+def test_ambiguous_module_and_symbol_candidates_remain_unresolved(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "ambiguous.py": "def work():\n    pass\ndef work():\n    pass\n",
+            "main.py": (
+                "from ambiguous import work\n"
+                "from package import value\n"
+                "work()\n"
+                "value()\n"
+            ),
+            "package.py": "value = 1\n",
+            "package/__init__.py": "value = 2\n",
+        },
+    )
+
+    imports = _relationships(results, "main.py", "IMPORTS")
+    calls = _relationships(results, "main.py", "CALLS")
+    assert all(relationship.target_entity_id is None for relationship in imports)
+    assert all(relationship.target_entity_id is None for relationship in calls)
+
+
+def test_same_basename_in_distinct_packages_does_not_confuse_resolution(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "admin/__init__.py": "",
+            "admin/user.py": "def identify():\n    return 'admin'\n",
+            "main.py": (
+                "from admin.user import identify as identify_admin\n"
+                "from services.user import identify as identify_service\n"
+                "identify_admin()\n"
+                "identify_service()\n"
+            ),
+            "services/__init__.py": "",
+            "services/user.py": "def identify():\n    return 'service'\n",
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["identify_admin"].target_entity_id == _entity(
+        results, "admin/user.py", "function", "identify"
+    ).id
+    assert calls["identify_service"].target_entity_id == _entity(
+        results, "services/user.py", "function", "identify"
+    ).id
+
+
+def test_preserves_containment_inheritance_and_source_evidence(tmp_path: Path) -> None:
+    inputs = _extract_repository(
+        tmp_path,
+        {
+            "base.py": "class Base:\n    pass\n",
+            "main.py": (
+                "from base import Base\n"
+                "class Child(Base):\n"
+                "    def run(self):\n"
+                "        Base()\n"
+            ),
+        },
+    )
+    original_main = _result_for(inputs, "main.py")
+    original_contains = _relationships(inputs, "main.py", "CONTAINS")
+    original_inherits = _relationships(inputs, "main.py", "INHERITS")
+
+    resolved = resolve_cross_file_relationships(inputs)
+    final_contains = _relationships(resolved, "main.py", "CONTAINS")
+    final_inherits = _relationships(resolved, "main.py", "INHERITS")
+
+    assert [(item.id, item.target_entity_id) for item in final_contains] == [
+        (item.id, item.target_entity_id) for item in original_contains
+    ]
+    assert [(item.id, item.target_entity_id) for item in final_inherits] == [
+        (item.id, item.target_entity_id) for item in original_inherits
+    ]
+    resolved_call = _relationship_for(
+        resolved, "main.py", "CALLS", callable_name="Base"
+    )
+    assert resolved_call.target_entity_id == _entity(
+        resolved, "base.py", "class", "Base"
+    ).id
+    assert resolved_call.source_range == b"Base()"
+    assert resolved_call.file_path == "main.py"
+    assert _result_for(resolved, "main.py").entities == original_main.entities
+
+
+def test_resolution_is_idempotent_preserves_integrity_and_serialization(
+    tmp_path: Path,
+) -> None:
+    initial = _extract_repository(
+        tmp_path,
+        {
+            "helpers.py": "def work():\n    pass\n",
+            "main.py": "from helpers import work\nwork()\n",
+        },
+    )
+    once = resolve_cross_file_relationships(initial)
+    twice = resolve_cross_file_relationships(once)
+    entity_ids = {entity.id for result in twice for entity in result.entities}
+    relationships = [
+        relationship for result in twice for relationship in result.relationships
+    ]
+
+    assert [
+        [(relationship.id, relationship.target_entity_id) for relationship in result.relationships]
+        for result in once
+    ] == [
+        [(relationship.id, relationship.target_entity_id) for relationship in result.relationships]
+        for result in twice
+    ]
+    assert len([relationship.id for relationship in relationships]) == len(
+        {relationship.id for relationship in relationships}
+    )
+    for relationship in relationships:
+        if relationship.resolution_status == "resolved":
+            assert relationship.target_entity_id in entity_ids
+        else:
+            assert relationship.target_entity_id is None
+    json.dumps([result.to_dict() for result in twice])
