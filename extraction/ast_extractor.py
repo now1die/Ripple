@@ -1,1 +1,655 @@
-"""Extract code entities and source locations from parsed syntax trees."""
+"""Extract Python code entities and relationships from Tree-sitter syntax trees.
+
+All line and column positions are zero-based, matching Tree-sitter. End
+positions are exclusive and columns count UTF-8 bytes. Raw source ranges are
+retained as bytes; ``to_dict()`` represents them as base64 strings.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+from typing import Literal
+
+from tree_sitter import Node
+
+from ingestion.parser import ParseResult, SyntaxErrorInfo
+
+
+EntityType = Literal["module", "class", "function", "method"]
+RelationshipType = Literal["CONTAINS", "IMPORTS", "CALLS", "INHERITS"]
+
+
+def _encoded_source_range(source_range: bytes) -> dict[str, str]:
+    return {
+        "source_range": base64.b64encode(source_range).decode("ascii"),
+        "source_range_encoding": "base64",
+    }
+
+
+@dataclass(frozen=True)
+class CodeEntity:
+    """An extracted module, class, function, or method."""
+
+    id: str
+    type: EntityType
+    name: str
+    qualified_name: str
+    file_path: str
+    start_line: int
+    end_line: int
+    start_column: int
+    end_column: int
+    attributes: dict[str, object]
+    source_range: bytes
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation of this entity."""
+        return {
+            "id": self.id,
+            "type": self.type,
+            "name": self.name,
+            "qualified_name": self.qualified_name,
+            "file_path": self.file_path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "start_column": self.start_column,
+            "end_column": self.end_column,
+            "attributes": self.attributes,
+            **_encoded_source_range(self.source_range),
+        }
+
+
+@dataclass(frozen=True)
+class Relationship:
+    """An extracted relationship with source evidence and resolution status."""
+
+    id: str
+    type: RelationshipType
+    source_entity_id: str
+    target_entity_id: str | None
+    file_path: str
+    start_line: int
+    end_line: int
+    start_column: int
+    end_column: int
+    attributes: dict[str, object]
+    resolution_status: Literal["resolved", "unresolved"]
+    source_range: bytes
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation of this relationship."""
+        return {
+            "id": self.id,
+            "type": self.type,
+            "source_entity_id": self.source_entity_id,
+            "target_entity_id": self.target_entity_id,
+            "file_path": self.file_path,
+            "start_line": self.start_line,
+            "end_line": self.end_line,
+            "start_column": self.start_column,
+            "end_column": self.end_column,
+            "attributes": self.attributes,
+            "resolution_status": self.resolution_status,
+            **_encoded_source_range(self.source_range),
+        }
+
+
+@dataclass(frozen=True)
+class ParseStatus:
+    """Parse outcome and syntax issues copied from the parser result."""
+
+    language: str
+    success: bool
+    has_error: bool
+    errors: tuple[SyntaxErrorInfo, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Return parser status with byte ranges encoded for JSON."""
+        return {
+            "language": self.language,
+            "success": self.success,
+            "has_error": self.has_error,
+            "errors": [
+                {
+                    "error_type": error.error_type,
+                    "start_line": error.start_line,
+                    "start_column": error.start_column,
+                    "end_line": error.end_line,
+                    "end_column": error.end_column,
+                    **_encoded_source_range(error.source_range),
+                }
+                for error in self.errors
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class ExtractionResult:
+    """Entities, relationships, and parser status for one source file."""
+
+    entities: tuple[CodeEntity, ...]
+    relationships: tuple[Relationship, ...]
+    parse_status: ParseStatus
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-compatible representation of the extraction."""
+        return {
+            "entities": [entity.to_dict() for entity in self.entities],
+            "relationships": [
+                relationship.to_dict() for relationship in self.relationships
+            ],
+            "parse_status": self.parse_status.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class _ClassRecord:
+    entity: CodeEntity
+    parent_scope_id: str
+
+
+@dataclass(frozen=True)
+class _PendingInheritance:
+    derived: CodeEntity
+    parent_scope_id: str
+    base_node: Node
+
+
+@dataclass(frozen=True)
+class _PendingCall:
+    node: Node
+    scope: CodeEntity
+
+
+def _normalize_file_path(file_path: str) -> str:
+    normalized = file_path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _node_text(node: Node) -> bytes:
+    return node.text or b""
+
+
+def _node_string(node: Node) -> str:
+    return _node_text(node).decode("utf-8", errors="replace")
+
+
+def _location(node: Node) -> dict[str, int]:
+    return {
+        "start_line": node.start_point.row,
+        "end_line": node.end_point.row,
+        "start_column": node.start_point.column,
+        "end_column": node.end_point.column,
+    }
+
+
+def _stable_id(prefix: str, values: object) -> str:
+    encoded = json.dumps(
+        values,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return f"{prefix}:{hashlib.sha256(encoded).hexdigest()}"
+
+
+def _make_entity(
+    *,
+    entity_type: EntityType,
+    name: str,
+    qualified_name: str,
+    file_path: str,
+    node: Node,
+    attributes: dict[str, object],
+) -> CodeEntity:
+    location = _location(node)
+    entity_id = _stable_id(
+        "entity",
+        [
+            file_path,
+            entity_type,
+            qualified_name,
+            location["start_line"],
+            location["start_column"],
+            location["end_line"],
+            location["end_column"],
+        ],
+    )
+    return CodeEntity(
+        id=entity_id,
+        type=entity_type,
+        name=name,
+        qualified_name=qualified_name,
+        file_path=file_path,
+        **location,
+        attributes=attributes,
+        source_range=_node_text(node),
+    )
+
+
+def _parameter_details(parameters_node: Node | None) -> list[dict[str, object]]:
+    if parameters_node is None:
+        return []
+
+    parameter_types = {
+        "identifier",
+        "typed_parameter",
+        "default_parameter",
+        "typed_default_parameter",
+        "list_splat_pattern",
+        "dictionary_splat_pattern",
+        "list_pattern",
+        "tuple_pattern",
+    }
+    parameters: list[dict[str, object]] = []
+    for node in parameters_node.named_children:
+        if node.type not in parameter_types:
+            continue
+
+        name_node = node if node.type == "identifier" else node.child_by_field_name("name")
+        if name_node is None and node.type in {
+            "list_splat_pattern",
+            "dictionary_splat_pattern",
+        }:
+            name_node = next(iter(node.named_children), None)
+
+        if node.type == "list_splat_pattern":
+            kind = "var_positional"
+        elif node.type == "dictionary_splat_pattern":
+            kind = "var_keyword"
+        else:
+            kind = "positional_or_keyword"
+
+        parameters.append(
+            {
+                "name": (
+                    _node_string(name_node)
+                    if name_node is not None and not name_node.is_missing
+                    else None
+                ),
+                "kind": kind,
+                "source": _node_string(node),
+            }
+        )
+    return parameters
+
+
+def _import_name(node: Node) -> tuple[str, str | None]:
+    if node.type == "aliased_import":
+        name_node = node.child_by_field_name("name")
+        alias_node = node.child_by_field_name("alias")
+        imported_name = _node_string(name_node) if name_node else ""
+        alias = _node_string(alias_node) if alias_node else None
+        return imported_name, alias
+    if node.type == "wildcard_import":
+        return "*", None
+    return _node_string(node), None
+
+
+def _relative_module(module_node: Node | None) -> tuple[str | None, int]:
+    if module_node is None:
+        return None, 0
+    if module_node.type != "relative_import":
+        return _node_string(module_node), 0
+
+    prefix_node = next(
+        (
+            child
+            for child in module_node.named_children
+            if child.type == "import_prefix"
+        ),
+        None,
+    )
+    relative_level = (
+        _node_text(prefix_node).count(b".") if prefix_node is not None else 0
+    )
+    module_name_node = next(
+        (
+            child
+            for child in module_node.named_children
+            if child.type != "import_prefix"
+        ),
+        None,
+    )
+    module_name = (
+        _node_string(module_name_node) if module_name_node is not None else None
+    )
+    return module_name, relative_level
+
+
+def _base_nodes(node: Node) -> list[Node]:
+    superclasses = node.child_by_field_name("superclasses")
+    if superclasses is None:
+        return []
+    return [
+        child
+        for child in superclasses.named_children
+        if child.type != "keyword_argument" and not child.is_missing
+    ]
+
+
+def _base_name(node: Node) -> str | None:
+    if node.type == "identifier":
+        return _node_string(node)
+    if node.type == "attribute":
+        return _node_string(node)
+    if node.type == "subscript":
+        value_node = node.child_by_field_name("value")
+        if value_node is not None and value_node.type in {"identifier", "attribute"}:
+            return _node_string(value_node)
+    return None
+
+
+def extract_code_entities(
+    parse_result: ParseResult, file_path: str
+) -> ExtractionResult:
+    """Extract Python entities and relationships from a parser result.
+
+    ``file_path`` is expected to be repository-relative. Locations use
+    zero-based Tree-sitter coordinates with exclusive end positions. Calls and
+    imports remain unresolved unless their targets can be established safely;
+    calls are conservatively left unresolved, and local inheritance edges are
+    emitted only when a unique preceding class definition in the same scope
+    matches the base name.
+    """
+    if parse_result.language != "python":
+        raise ValueError(
+            f"Unsupported parse language {parse_result.language!r}; "
+            "only 'python' is supported."
+        )
+
+    normalized_path = _normalize_file_path(file_path)
+    root_node = parse_result.root_node
+    module_path = PurePosixPath(normalized_path)
+    module_name = module_path.stem or module_path.name or normalized_path
+    module_qualified_name = module_path.with_suffix("").as_posix().replace("/", ".")
+    if not module_qualified_name:
+        module_qualified_name = module_name
+
+    module_entity = _make_entity(
+        entity_type="module",
+        name=module_name,
+        qualified_name=module_qualified_name,
+        file_path=normalized_path,
+        node=root_node,
+        attributes={"language": parse_result.language},
+    )
+    entities = [module_entity]
+    relationships: list[Relationship] = []
+    relationship_ids: set[str] = set()
+    class_records: list[_ClassRecord] = []
+    pending_inheritances: list[_PendingInheritance] = []
+    pending_calls: list[_PendingCall] = []
+
+    def add_relationship(
+        relationship_type: RelationshipType,
+        source_entity: CodeEntity,
+        target_entity: CodeEntity | None,
+        node: Node,
+        attributes: dict[str, object],
+        resolution_status: Literal["resolved", "unresolved"],
+    ) -> None:
+        location = _location(node)
+        relationship_id = _stable_id(
+            "relationship",
+            [
+                relationship_type,
+                source_entity.id,
+                target_entity.id if target_entity is not None else None,
+                normalized_path,
+                location,
+                attributes,
+            ],
+        )
+        if relationship_id in relationship_ids:
+            return
+        relationship_ids.add(relationship_id)
+        relationships.append(
+            Relationship(
+                id=relationship_id,
+                type=relationship_type,
+                source_entity_id=source_entity.id,
+                target_entity_id=target_entity.id if target_entity is not None else None,
+                file_path=normalized_path,
+                **location,
+                attributes=attributes,
+                resolution_status=resolution_status,
+                source_range=_node_text(node),
+            )
+        )
+
+    def process_import(node: Node, scope: CodeEntity) -> None:
+        if node.type == "import_statement":
+            for imported in node.named_children:
+                imported_name, alias = _import_name(imported)
+                add_relationship(
+                    "IMPORTS",
+                    scope,
+                    None,
+                    node,
+                    {
+                        "imported_module": imported_name,
+                        "imported_symbol": None,
+                        "alias": alias,
+                        "relative_level": 0,
+                    },
+                    "unresolved",
+                )
+            return
+
+        module_node = node.child_by_field_name("module_name")
+        imported_module, relative_level = _relative_module(module_node)
+        for child in node.named_children:
+            if child == module_node:
+                continue
+            imported_symbol, alias = _import_name(child)
+            add_relationship(
+                "IMPORTS",
+                scope,
+                None,
+                node,
+                {
+                    "imported_module": imported_module,
+                    "imported_symbol": imported_symbol,
+                    "alias": alias,
+                    "relative_level": relative_level,
+                },
+                "unresolved",
+            )
+
+    def walk(node: Node, scope: CodeEntity) -> None:
+        if node.type == "ERROR" or node.is_missing:
+            return
+
+        if node.type == "class_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node is None or name_node.type != "identifier" or name_node.is_missing:
+                return
+
+            name = _node_string(name_node)
+            qualified_name = f"{scope.qualified_name}.{name}"
+            bases = _base_nodes(node)
+            base_names = [
+                base_name
+                for base in bases
+                if (base_name := _base_name(base)) is not None
+            ]
+            class_entity = _make_entity(
+                entity_type="class",
+                name=name,
+                qualified_name=qualified_name,
+                file_path=normalized_path,
+                node=node,
+                attributes={
+                    "parent_entity_id": scope.id,
+                    "parent_qualified_name": scope.qualified_name,
+                    "base_names": base_names,
+                },
+            )
+            entities.append(class_entity)
+            class_records.append(_ClassRecord(class_entity, scope.id))
+            for base in bases:
+                if base.type == "identifier" and not base.is_missing:
+                    pending_inheritances.append(
+                        _PendingInheritance(class_entity, scope.id, base)
+                    )
+            add_relationship(
+                "CONTAINS",
+                scope,
+                class_entity,
+                node,
+                {"child_type": "class"},
+                "resolved",
+            )
+
+            body: Node | None = None
+            for index, child in enumerate(node.children):
+                if not child.is_named:
+                    continue
+                if node.field_name_for_child(index) == "body":
+                    body = child
+                else:
+                    walk(child, scope)
+            if body is not None:
+                walk(body, class_entity)
+            return
+
+        if node.type == "function_definition":
+            name_node = node.child_by_field_name("name")
+            if name_node is None or name_node.type != "identifier" or name_node.is_missing:
+                return
+
+            name = _node_string(name_node)
+            entity_type: EntityType = (
+                "method" if scope.type == "class" else "function"
+            )
+            qualified_name = f"{scope.qualified_name}.{name}"
+            parameters = _parameter_details(node.child_by_field_name("parameters"))
+            is_async = any(child.type == "async" for child in node.children)
+            function_entity = _make_entity(
+                entity_type=entity_type,
+                name=name,
+                qualified_name=qualified_name,
+                file_path=normalized_path,
+                node=node,
+                attributes={
+                    "parent_entity_id": scope.id,
+                    "parent_qualified_name": scope.qualified_name,
+                    "parameters": parameters,
+                    "is_async": is_async,
+                },
+            )
+            entities.append(function_entity)
+            add_relationship(
+                "CONTAINS",
+                scope,
+                function_entity,
+                node,
+                {"child_type": entity_type},
+                "resolved",
+            )
+
+            body = None
+            for index, child in enumerate(node.children):
+                if not child.is_named:
+                    continue
+                if node.field_name_for_child(index) == "body":
+                    body = child
+                else:
+                    walk(child, scope)
+            if body is not None:
+                walk(body, function_entity)
+            return
+
+        if node.type in {"import_statement", "import_from_statement"}:
+            process_import(node, scope)
+        elif node.type == "call":
+            pending_calls.append(_PendingCall(node, scope))
+
+        for child in node.named_children:
+            walk(child, scope)
+
+    walk(root_node, module_entity)
+
+    for pending in pending_inheritances:
+        base_name = _node_string(pending.base_node)
+        derived_position = (
+            pending.derived.start_line,
+            pending.derived.start_column,
+        )
+        candidates = [
+            record.entity
+            for record in class_records
+            if record.parent_scope_id == pending.parent_scope_id
+            and record.entity.name == base_name
+            and record.entity.id != pending.derived.id
+            and (record.entity.start_line, record.entity.start_column) < derived_position
+        ]
+        if len(candidates) == 1:
+            add_relationship(
+                "INHERITS",
+                pending.derived,
+                candidates[0],
+                pending.base_node,
+                {"base_name": base_name},
+                "resolved",
+            )
+
+    class_names = {record.entity.name for record in class_records}
+    for pending in pending_calls:
+        callable_node = pending.node.child_by_field_name("function")
+        callable_name = (
+            _node_string(callable_node) if callable_node is not None else ""
+        )
+        if callable_node is not None and callable_node.type == "attribute":
+            call_category = "attribute"
+        elif callable_node is not None and callable_node.type == "identifier":
+            call_category = (
+                "constructor_candidate"
+                if callable_name in class_names
+                else "direct"
+            )
+        else:
+            call_category = "dynamic"
+
+        add_relationship(
+            "CALLS",
+            pending.scope,
+            None,
+            pending.node,
+            {
+                "call_expression": _node_string(pending.node),
+                "callable_name": callable_name,
+                "call_category": call_category,
+                "enclosing_entity_id": pending.scope.id,
+                "enclosing_qualified_name": pending.scope.qualified_name,
+            },
+            "unresolved",
+        )
+
+    relationships.sort(
+        key=lambda relationship: (
+            relationship.start_line,
+            relationship.start_column,
+            relationship.end_line,
+            relationship.end_column,
+            relationship.type,
+            relationship.id,
+        )
+    )
+    return ExtractionResult(
+        entities=tuple(entities),
+        relationships=tuple(relationships),
+        parse_status=ParseStatus(
+            language=parse_result.language,
+            success=parse_result.success,
+            has_error=parse_result.has_error,
+            errors=parse_result.errors,
+        ),
+    )
