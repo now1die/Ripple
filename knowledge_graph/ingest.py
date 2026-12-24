@@ -44,17 +44,12 @@ def snapshot_repository(
 ) -> GraphSnapshot:
     """Build the graph snapshot of a repository's current commit.
 
+    Uncommitted changes are not included.
+
     ``repository`` identifies the project in the graph and defaults to the
     name of its root directory.
     """
     root = Path(_git_output(Path(repository_path), "rev-parse", "--show-toplevel"))
-    # The loader may read working-tree files, and uncommitted edits would then
-    # be recorded as facts about a commit that does not contain them.
-    if _git_output(root, "status", "--porcelain", "--untracked-files=no"):
-        raise IngestError(
-            f"{root} has uncommitted changes to tracked files; "
-            "commit or stash them first."
-        )
     return build_snapshot(analyze_repository(root), repository or root.name)
 
 

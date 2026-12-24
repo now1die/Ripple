@@ -143,18 +143,9 @@ def build_snapshot(
 
     local_names = _local_top_level_names([file.file_path for file in analysis.files])
     for extraction in analysis.extraction_results:
-        inherited: set[tuple[str, str]] = set()
         for relationship in extraction.relationships:
             source_uid = node_uid(repository, relationship.source_entity_id)
             line = relationship.start_line
-            if relationship.type == "INHERITS":
-                inherited.add(
-                    (
-                        relationship.source_entity_id,
-                        relationship.attributes["base_name"],
-                    )
-                )
-
             if relationship.target_entity_id is not None:
                 target_uid = node_uid(repository, relationship.target_entity_id)
                 edge_lines[(relationship.type, source_uid, target_uid)].append(line)
@@ -185,19 +176,6 @@ def build_snapshot(
             claim_lines[
                 (relationship.type, source_uid, target, relationship.resolution_status)
             ].append(line)
-
-        # The extractor emits no relationship for bases it cannot resolve.
-        for entity in extraction.entities:
-            for base_name in entity.attributes.get("base_names", []):
-                if (entity.id, base_name) not in inherited:
-                    claim_lines[
-                        (
-                            "INHERITS",
-                            node_uid(repository, entity.id),
-                            _name_or_placeholder(base_name),
-                            "unresolved",
-                        )
-                    ].append(entity.start_line)
 
     for (claim_type, source_uid, target, status), lines in claim_lines.items():
         digest = hashlib.sha256(

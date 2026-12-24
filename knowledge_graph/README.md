@@ -15,9 +15,9 @@ python -m knowledge_graph path/to/repo --name my-project --neo4j
 
 Neo4j 5.6 or later is required.
 
-The repository must have no uncommitted changes to tracked files. Run the
-command again after new commits to update the graph. Each new commit must
-descend from the last one stored. `--name` identifies the project, so keep it
+The graph describes the last commit, so uncommitted changes are not included. Run
+the command again after new commits to update it. Each new commit must descend
+from the last one stored. `--name` identifies the project, so keep it
 the same between runs.
 
 | Module | Purpose |

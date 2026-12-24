@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from knowledge_graph.__main__ import main
-from knowledge_graph.ingest import IngestError, snapshot_repository
+from knowledge_graph.ingest import snapshot_repository
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
 
@@ -151,12 +151,11 @@ def test_identifiers_survive_line_moves_and_separate_repositories(
     assert {n.uid for n in first.nodes}.isdisjoint(n.uid for n in other.nodes)
 
 
-def test_rejects_uncommitted_changes(tmp_path: Path) -> None:
-    _snapshot(tmp_path / "r", {"a.py": ""})
+def test_uncommitted_changes_are_not_included(tmp_path: Path) -> None:
+    committed = _snapshot(tmp_path / "r", {"a.py": ""})
     (tmp_path / "r" / "a.py").write_text("def new(): pass\n")
 
-    with pytest.raises(IngestError, match="uncommitted"):
-        snapshot_repository(tmp_path / "r")
+    assert snapshot_repository(tmp_path / "r", "demo") == committed
 
 
 @pytest.mark.parametrize(
