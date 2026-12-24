@@ -1,0 +1,195 @@
+{
+  "schema_version": "1.0",
+  "repository": "demo-auth",
+  "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+  "producer": {
+    "component": "evidence",
+    "name": "evomind-evidence-collector",
+    "version": "0.1.0",
+    "generated_at": "2026-12-21T09:30:00Z"
+  },
+  "collections": {
+    "commits": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+          "commit_hash": "e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+          "parent_hashes": [],
+          "authored_at": "2026-12-20T09:00:00Z",
+          "committed_at": "2026-12-20T09:00:00Z",
+          "changes": [
+            {"file_path": "auth.py", "change_type": "added", "previous_path": null},
+            {"file_path": "requirements.txt", "change_type": "added", "previous_path": null}
+          ],
+          "fixes_issue_ids": [],
+          "evidence_ids": []
+        },
+        {
+          "id": "commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+          "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+          "parent_hashes": ["e0575773826e22cf75a0b9a0d4ac66b5d460c47c"],
+          "authored_at": "2026-12-21T09:00:00Z",
+          "committed_at": "2026-12-21T09:00:00Z",
+          "changes": [
+            {"file_path": "auth.py", "change_type": "modified", "previous_path": null},
+            {"file_path": "legacy.py", "change_type": "added", "previous_path": null},
+            {"file_path": "tests/test_auth.py", "change_type": "added", "previous_path": null}
+          ],
+          "fixes_issue_ids": ["issue:github:7"],
+          "evidence_ids": []
+        }
+      ]
+    },
+    "issues": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "issue:github:7",
+          "provider": "github",
+          "number": 7,
+          "title": "Replace MD5 password hashing",
+          "state": "closed",
+          "created_at": "2026-12-20T10:00:00Z",
+          "closed_at": "2026-12-21T09:01:00Z",
+          "url": "https://github.com/example/demo-auth/issues/7",
+          "evidence_ids": []
+        }
+      ]
+    },
+    "pull_requests": {
+      "collection_status": "failed",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [{"code": "rate_limited", "message": "GitHub API returned 403", "file_path": null}],
+      "records": null
+    },
+    "dependencies": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "dependency:c2a2019b57942baf654c89e0a0b247a38c0506b3bd6a8a4512af9111d625a743",
+          "package": {"ecosystem": "pypi", "name": "requests"},
+          "version_specifier": ">=2.31",
+          "resolved_version": null,
+          "group": "runtime",
+          "marker": null,
+          "is_direct": true,
+          "location": {
+            "file_path": "requirements.txt",
+            "start_line": 0,
+            "start_column": 0,
+            "end_line": 0,
+            "end_column": 14
+          },
+          "evidence_ids": []
+        }
+      ]
+    },
+    "tests": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "test:pytest:tests/test_auth.py::test_hash_is_hex",
+          "framework": "pytest",
+          "node_id": "tests/test_auth.py::test_hash_is_hex",
+          "entity_id": "entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+          "is_parameterized": false,
+          "markers": [],
+          "evidence_ids": []
+        }
+      ]
+    },
+    "test_mappings": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "test_mapping:d3d207cfb24b2abe26d7854c07283ffe2b431fc58ef55316ecd65af82741e4c7",
+          "test_id": "test:pytest:tests/test_auth.py::test_hash_is_hex",
+          "entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "method": "coverage",
+          "evidence_ids": ["evidence:855baf2b967fdec8fb181f4cfecad2d6e381e1339ec6090fba6721d29f586f27"]
+        }
+      ]
+    },
+    "ci_runs": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "ci_run:github_actions:812345:1",
+          "provider": "github_actions",
+          "run_id": "812345",
+          "attempt": 1,
+          "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+          "workflow": "tests",
+          "status": "passed",
+          "started_at": "2026-12-21T09:10:00Z",
+          "finished_at": "2026-12-21T09:12:00Z",
+          "url": "https://github.com/example/demo-auth/actions/runs/812345",
+          "evidence_ids": []
+        }
+      ]
+    },
+    "test_results": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "test_result:40980a20728e28b96ed5d5b4bb98fc62d760f86859d15dbbd070cfaee0df545c",
+          "run_id": "ci_run:github_actions:812345:1",
+          "test_id": "test:pytest:tests/test_auth.py::test_hash_is_hex",
+          "case_id": null,
+          "attempt": 1,
+          "outcome": "passed",
+          "duration_ms": 3,
+          "failure_type": null,
+          "evidence_ids": ["evidence:cc0e7953900ee437c269d094155ce9989be64084af5ba39cda45f9a456ac16ed"]
+        }
+      ]
+    },
+    "evidence": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:30:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "evidence:855baf2b967fdec8fb181f4cfecad2d6e381e1339ec6090fba6721d29f586f27",
+          "kind": "coverage",
+          "source": {"name": "coverage.py", "version": "7.6.1", "locator": "github_actions/812345/coverage.json"},
+          "collected_at": "2026-12-21T09:30:00Z",
+          "content_hash": "633a4de404e2d8fa58cb4bdb968837068bb23e9f7688cbf1e5ec1670992cbe26",
+          "location": null
+        },
+        {
+          "id": "evidence:cc0e7953900ee437c269d094155ce9989be64084af5ba39cda45f9a456ac16ed",
+          "kind": "test_report",
+          "source": {"name": "pytest", "version": "8.3.4", "locator": "github_actions/812345/junit.xml"},
+          "collected_at": "2026-12-21T09:30:00Z",
+          "content_hash": "858e38374a6eb4684b4c2a699405026782801826779b7959c120a0577a297feb",
+          "location": null
+        }
+      ]
+    }
+  }
+}

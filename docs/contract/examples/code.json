@@ -1,0 +1,313 @@
+{
+  "schema_version": "1.0",
+  "repository": "demo-auth",
+  "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+  "producer": {
+    "component": "code",
+    "name": "evomind-code-extractor",
+    "version": "0.1.0",
+    "generated_at": "2026-12-21T09:05:00Z"
+  },
+  "collections": {
+    "files": {
+      "collection_status": "complete",
+      "collected_at": "2026-12-21T09:05:00Z",
+      "incomplete_paths": null,
+      "errors": [],
+      "records": [
+        {
+          "id": "file:auth.py",
+          "file_path": "auth.py",
+          "language": "python",
+          "category": "source",
+          "format": null,
+          "size_bytes": 107,
+          "source_hash": "f28599e5770db52a95f0339733f769eb6cbaf4fd4c95fd0fb3d8795838942972",
+          "parse_status": "ok",
+          "parse_errors": []
+        },
+        {
+          "id": "file:legacy.py",
+          "file_path": "legacy.py",
+          "language": "python",
+          "category": "source",
+          "format": null,
+          "size_bytes": 22,
+          "source_hash": "6b8c8a725c23dc076d9a2c185ce4e02435746bc3b4f99906d13de360e56898c7",
+          "parse_status": "syntax_errors",
+          "parse_errors": [
+            {
+              "error_type": "MISSING",
+              "location": {
+                "file_path": "legacy.py",
+                "start_line": 0,
+                "start_column": 11,
+                "end_line": 0,
+                "end_column": 11
+              }
+            }
+          ]
+        },
+        {
+          "id": "file:requirements.txt",
+          "file_path": "requirements.txt",
+          "language": null,
+          "category": "documentation",
+          "format": "text",
+          "size_bytes": 15,
+          "source_hash": "209e1da5d2db63b9cfab55375c11fa874941bcf6ab06fb035f9d72d89f14be4f",
+          "parse_status": "not_parsed",
+          "parse_errors": []
+        },
+        {
+          "id": "file:tests/test_auth.py",
+          "file_path": "tests/test_auth.py",
+          "language": "python",
+          "category": "source",
+          "format": null,
+          "size_bytes": 109,
+          "source_hash": "7f5494a28b95790d8c24a0ad80e2d078b1e7a2c98688e5103408ab2b9edba051",
+          "parse_status": "ok",
+          "parse_errors": []
+        }
+      ]
+    },
+    "entities": {
+      "collection_status": "partial",
+      "collected_at": "2026-12-21T09:05:00Z",
+      "incomplete_paths": ["legacy.py"],
+      "errors": [{"code": "syntax_error", "message": "File contains syntax errors", "file_path": "legacy.py"}],
+      "records": [
+        {
+          "id": "entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+          "type": "module",
+          "name": "auth",
+          "qualified_name": "auth",
+          "parent_entity_id": null,
+          "location": {"file_path": "auth.py", "start_line": 0, "start_column": 0, "end_line": 5, "end_column": 0},
+          "source_hash": "f28599e5770db52a95f0339733f769eb6cbaf4fd4c95fd0fb3d8795838942972",
+          "attributes": {}
+        },
+        {
+          "id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "type": "function",
+          "name": "hash_password",
+          "qualified_name": "auth.hash_password",
+          "parent_entity_id": "entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+          "location": {"file_path": "auth.py", "start_line": 3, "start_column": 0, "end_line": 4, "end_column": 54},
+          "source_hash": "05cf364fbc8de6099c970b34900e80519e431cfd66ef7b0417900cb552f463ee",
+          "attributes": {
+            "decorators": [],
+            "parameters": [
+              {"name": "password", "kind": "positional_or_keyword"},
+              {"name": "salt", "kind": "positional_or_keyword"}
+            ],
+            "is_async": false,
+            "is_pytest_fixture": false,
+            "is_parameterized_test": false
+          }
+        },
+        {
+          "id": "entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+          "type": "module",
+          "name": "legacy",
+          "qualified_name": "legacy",
+          "parent_entity_id": null,
+          "location": {"file_path": "legacy.py", "start_line": 0, "start_column": 0, "end_line": 2, "end_column": 0},
+          "source_hash": "6b8c8a725c23dc076d9a2c185ce4e02435746bc3b4f99906d13de360e56898c7",
+          "attributes": {}
+        },
+        {
+          "id": "entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+          "type": "function",
+          "name": "broken",
+          "qualified_name": "legacy.broken",
+          "parent_entity_id": "entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+          "location": {"file_path": "legacy.py", "start_line": 0, "start_column": 0, "end_line": 1, "end_column": 8},
+          "source_hash": "312360d6fed2712394b1b1fafe9616476f9362a4a9f9d829a46e7cd14e5fa433",
+          "attributes": {
+            "decorators": [],
+            "parameters": [],
+            "is_async": false,
+            "is_pytest_fixture": false,
+            "is_parameterized_test": false
+          }
+        },
+        {
+          "id": "entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+          "type": "module",
+          "name": "test_auth",
+          "qualified_name": "tests.test_auth",
+          "parent_entity_id": null,
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 0,
+            "start_column": 0,
+            "end_line": 5,
+            "end_column": 0
+          },
+          "source_hash": "7f5494a28b95790d8c24a0ad80e2d078b1e7a2c98688e5103408ab2b9edba051",
+          "attributes": {}
+        },
+        {
+          "id": "entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+          "type": "function",
+          "name": "test_hash_is_hex",
+          "qualified_name": "tests.test_auth.test_hash_is_hex",
+          "parent_entity_id": "entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 3,
+            "start_column": 0,
+            "end_line": 4,
+            "end_column": 51
+          },
+          "source_hash": "6128e8c3f406254c2d4ff50f1a5496fffa9d253d41e77d594b0ae88a766607c4",
+          "attributes": {
+            "decorators": [],
+            "parameters": [],
+            "is_async": false,
+            "is_pytest_fixture": false,
+            "is_parameterized_test": false
+          }
+        }
+      ]
+    },
+    "relationships": {
+      "collection_status": "partial",
+      "collected_at": "2026-12-21T09:05:00Z",
+      "incomplete_paths": ["legacy.py"],
+      "errors": [{"code": "syntax_error", "message": "File contains syntax errors", "file_path": "legacy.py"}],
+      "records": [
+        {
+          "id": "relationship:a595d2ed1884fa8792e6f222ee6590045a7a72e48128a80017ee788e6ad95ff2",
+          "type": "IMPORTS",
+          "source_entity_id": "entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+          "target_entity_id": null,
+          "target_name": "hashlib",
+          "resolution_status": "unresolved",
+          "candidate_entity_ids": [],
+          "location": {"file_path": "auth.py", "start_line": 0, "start_column": 0, "end_line": 0, "end_column": 14},
+          "attributes": {"imported_module": "hashlib", "imported_symbol": null, "alias": null, "relative_level": 0}
+        },
+        {
+          "id": "relationship:86b04cb2a73aab0d6cab6c65d3cca22c51ffdcd90e57ae8b939b3e45e383b06c",
+          "type": "CONTAINS",
+          "source_entity_id": "entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+          "target_entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "target_name": null,
+          "resolution_status": "resolved",
+          "candidate_entity_ids": [],
+          "location": {"file_path": "auth.py", "start_line": 3, "start_column": 0, "end_line": 4, "end_column": 54},
+          "attributes": {}
+        },
+        {
+          "id": "relationship:2c9a42a7eb1d43299f094e526f7d7d35df3844a750b8a40f1cc6bc6b3ded3210",
+          "type": "CALLS",
+          "source_entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "target_entity_id": null,
+          "target_name": "hashlib.sha256",
+          "resolution_status": "unresolved",
+          "candidate_entity_ids": [],
+          "location": {"file_path": "auth.py", "start_line": 4, "start_column": 11, "end_line": 4, "end_column": 42},
+          "attributes": {"call_category": "attribute"}
+        },
+        {
+          "id": "relationship:9ffb87877fdb5756fb067a813d0f7e923bced95645026ece1d969e569efebb0f",
+          "type": "CALLS",
+          "source_entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "target_entity_id": null,
+          "target_name": "<expression>",
+          "resolution_status": "unresolved",
+          "candidate_entity_ids": [],
+          "location": {"file_path": "auth.py", "start_line": 4, "start_column": 11, "end_line": 4, "end_column": 54},
+          "attributes": {"call_category": "attribute"}
+        },
+        {
+          "id": "relationship:645de120904e55b214640703c9884ef4fb990651c9609d0f35f605f73eab60e0",
+          "type": "CONTAINS",
+          "source_entity_id": "entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+          "target_entity_id": "entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+          "target_name": null,
+          "resolution_status": "resolved",
+          "candidate_entity_ids": [],
+          "location": {"file_path": "legacy.py", "start_line": 0, "start_column": 0, "end_line": 1, "end_column": 8},
+          "attributes": {}
+        },
+        {
+          "id": "relationship:eb6b25486d7823d7db05d32371f7e70dd061be790d8c99c837daea61dce9e945",
+          "type": "IMPORTS",
+          "source_entity_id": "entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+          "target_entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "target_name": "auth:hash_password",
+          "resolution_status": "resolved",
+          "candidate_entity_ids": [],
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 0,
+            "start_column": 0,
+            "end_line": 0,
+            "end_column": 30
+          },
+          "attributes": {
+            "imported_module": "auth",
+            "imported_symbol": "hash_password",
+            "alias": null,
+            "relative_level": 0
+          }
+        },
+        {
+          "id": "relationship:b8640f01121db1e468e8ca8d2dc65189b6959af50070a6f89d2637f3cbf4688f",
+          "type": "CONTAINS",
+          "source_entity_id": "entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+          "target_entity_id": "entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+          "target_name": null,
+          "resolution_status": "resolved",
+          "candidate_entity_ids": [],
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 3,
+            "start_column": 0,
+            "end_line": 4,
+            "end_column": 51
+          },
+          "attributes": {}
+        },
+        {
+          "id": "relationship:9a7d8463fad5e725c5a780e1254da177c81981a3df8455cc0b6dde093118004c",
+          "type": "CALLS",
+          "source_entity_id": "entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+          "target_entity_id": null,
+          "target_name": "len",
+          "resolution_status": "unresolved",
+          "candidate_entity_ids": [],
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 4,
+            "start_column": 11,
+            "end_line": 4,
+            "end_column": 45
+          },
+          "attributes": {"call_category": "direct"}
+        },
+        {
+          "id": "relationship:3b16ce74f5ad0ef55386c259a3033a4b675d4bef53511440cca3083c0df2bf9b",
+          "type": "CALLS",
+          "source_entity_id": "entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+          "target_entity_id": "entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+          "target_name": "hash_password",
+          "resolution_status": "resolved",
+          "candidate_entity_ids": [],
+          "location": {
+            "file_path": "tests/test_auth.py",
+            "start_line": 4,
+            "start_column": 15,
+            "end_line": 4,
+            "end_column": 44
+          },
+          "attributes": {"call_category": "direct"}
+        }
+      ]
+    }
+  }
+}

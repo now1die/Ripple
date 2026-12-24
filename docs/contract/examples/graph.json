@@ -1,0 +1,732 @@
+{
+  "schema_version": "1.0",
+  "repository": "demo-auth",
+  "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+  "producer": {
+    "component": "graph",
+    "name": "evomind-knowledge-graph",
+    "version": "0.1.0",
+    "generated_at": "2026-12-21T09:35:00Z"
+  },
+  "inputs": [
+    {
+      "producer": {
+        "component": "code",
+        "name": "evomind-code-extractor",
+        "version": "0.1.0",
+        "generated_at": "2026-12-21T09:05:00Z"
+      },
+      "file_hash": "328a902dcb1e97ac82fe724a0bc2407de422618a9fdd40c8fc12efb3054bce96"
+    },
+    {
+      "producer": {
+        "component": "evidence",
+        "name": "evomind-evidence-collector",
+        "version": "0.1.0",
+        "generated_at": "2026-12-21T09:30:00Z"
+      },
+      "file_hash": "954c6bd67f012fb26d0e0a19311d4a1ee91fe99494e75ea549e8f09bb0725493"
+    }
+  ],
+  "collections": {
+    "files": {"collection_status": "complete", "incomplete_paths": null},
+    "entities": {"collection_status": "partial", "incomplete_paths": ["legacy.py"]},
+    "relationships": {"collection_status": "partial", "incomplete_paths": ["legacy.py"]},
+    "commits": {"collection_status": "complete", "incomplete_paths": null},
+    "issues": {"collection_status": "complete", "incomplete_paths": null},
+    "pull_requests": {"collection_status": "failed", "incomplete_paths": null},
+    "dependencies": {"collection_status": "complete", "incomplete_paths": null},
+    "tests": {"collection_status": "complete", "incomplete_paths": null},
+    "test_mappings": {"collection_status": "complete", "incomplete_paths": null},
+    "ci_runs": {"collection_status": "complete", "incomplete_paths": null},
+    "test_results": {"collection_status": "complete", "incomplete_paths": null},
+    "evidence": {"collection_status": "complete", "incomplete_paths": null}
+  },
+  "skipped_records": [],
+  "nodes": [
+    {
+      "uid": "demo-auth|file:auth.py",
+      "label": "File",
+      "properties": {
+        "name": "auth.py",
+        "file_path": "auth.py",
+        "language": "python",
+        "category": "source",
+        "format": null,
+        "source_hash": "f28599e5770db52a95f0339733f769eb6cbaf4fd4c95fd0fb3d8795838942972",
+        "has_syntax_error": false,
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|file:legacy.py",
+      "label": "File",
+      "properties": {
+        "name": "legacy.py",
+        "file_path": "legacy.py",
+        "language": "python",
+        "category": "source",
+        "format": null,
+        "source_hash": "6b8c8a725c23dc076d9a2c185ce4e02435746bc3b4f99906d13de360e56898c7",
+        "has_syntax_error": true,
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|file:requirements.txt",
+      "label": "File",
+      "properties": {
+        "name": "requirements.txt",
+        "file_path": "requirements.txt",
+        "language": null,
+        "category": "documentation",
+        "format": "text",
+        "source_hash": "209e1da5d2db63b9cfab55375c11fa874941bcf6ab06fb035f9d72d89f14be4f",
+        "has_syntax_error": null,
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|file:tests/test_auth.py",
+      "label": "File",
+      "properties": {
+        "name": "test_auth.py",
+        "file_path": "tests/test_auth.py",
+        "language": "python",
+        "category": "source",
+        "format": null,
+        "source_hash": "7f5494a28b95790d8c24a0ad80e2d078b1e7a2c98688e5103408ab2b9edba051",
+        "has_syntax_error": false,
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+      "label": "Module",
+      "properties": {
+        "name": "auth",
+        "qualified_name": "auth",
+        "file_path": "auth.py",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 5,
+        "end_column": 0,
+        "source_hash": "f28599e5770db52a95f0339733f769eb6cbaf4fd4c95fd0fb3d8795838942972",
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "label": "Function",
+      "properties": {
+        "name": "hash_password",
+        "qualified_name": "auth.hash_password",
+        "file_path": "auth.py",
+        "start_line": 3,
+        "start_column": 0,
+        "end_line": 4,
+        "end_column": 54,
+        "source_hash": "05cf364fbc8de6099c970b34900e80519e431cfd66ef7b0417900cb552f463ee",
+        "decorators": [],
+        "parameter_count": 2,
+        "is_async": false,
+        "is_pytest_fixture": false,
+        "is_parameterized_test": false,
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+      "label": "Module",
+      "properties": {
+        "name": "legacy",
+        "qualified_name": "legacy",
+        "file_path": "legacy.py",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 2,
+        "end_column": 0,
+        "source_hash": "6b8c8a725c23dc076d9a2c185ce4e02435746bc3b4f99906d13de360e56898c7",
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+      "label": "Function",
+      "properties": {
+        "name": "broken",
+        "qualified_name": "legacy.broken",
+        "file_path": "legacy.py",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 1,
+        "end_column": 8,
+        "source_hash": "312360d6fed2712394b1b1fafe9616476f9362a4a9f9d829a46e7cd14e5fa433",
+        "decorators": [],
+        "parameter_count": 0,
+        "is_async": false,
+        "is_pytest_fixture": false,
+        "is_parameterized_test": false,
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+      "label": "Module",
+      "properties": {
+        "name": "test_auth",
+        "qualified_name": "tests.test_auth",
+        "file_path": "tests/test_auth.py",
+        "start_line": 0,
+        "start_column": 0,
+        "end_line": 5,
+        "end_column": 0,
+        "source_hash": "7f5494a28b95790d8c24a0ad80e2d078b1e7a2c98688e5103408ab2b9edba051",
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "label": "Function",
+      "properties": {
+        "name": "test_hash_is_hex",
+        "qualified_name": "tests.test_auth.test_hash_is_hex",
+        "file_path": "tests/test_auth.py",
+        "start_line": 3,
+        "start_column": 0,
+        "end_line": 4,
+        "end_column": 51,
+        "source_hash": "6128e8c3f406254c2d4ff50f1a5496fffa9d253d41e77d594b0ae88a766607c4",
+        "decorators": [],
+        "parameter_count": 0,
+        "is_async": false,
+        "is_pytest_fixture": false,
+        "is_parameterized_test": false,
+        "collections": ["entities"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|external:hashlib",
+      "label": "ExternalModule",
+      "properties": {
+        "name": "hashlib",
+        "is_standard_library": true,
+        "collections": ["relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|claim:675cd97e141706772188dfb23ec5e6c0e49ba613937607a7051231199c4c3f48",
+      "label": "CandidateClaim",
+      "properties": {
+        "claim_type": "CALLS",
+        "target_name": "hashlib.sha256",
+        "status": "unresolved",
+        "candidate_uids": [],
+        "file_path": "auth.py",
+        "lines": [4],
+        "locations": ["4:11-4:42"],
+        "collections": ["relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|claim:8873191783d900eed720d76676616a43542f89cf240e27486c770fb50641588b",
+      "label": "CandidateClaim",
+      "properties": {
+        "claim_type": "CALLS",
+        "target_name": "<expression>",
+        "status": "unresolved",
+        "candidate_uids": [],
+        "file_path": "auth.py",
+        "lines": [4],
+        "locations": ["4:11-4:54"],
+        "collections": ["relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|claim:938dd49c728d8d4d21f7f008429123a02fba8c8908f16144ee2454e65a6ffd0b",
+      "label": "CandidateClaim",
+      "properties": {
+        "claim_type": "CALLS",
+        "target_name": "len",
+        "status": "unresolved",
+        "candidate_uids": [],
+        "file_path": "tests/test_auth.py",
+        "lines": [4],
+        "locations": ["4:11-4:45"],
+        "collections": ["relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "demo-auth|evidence:855baf2b967fdec8fb181f4cfecad2d6e381e1339ec6090fba6721d29f586f27",
+      "label": "Evidence",
+      "properties": {
+        "kind": "coverage",
+        "source": "coverage.py",
+        "source_version": "7.6.1",
+        "locator": "github_actions/812345/coverage.json",
+        "collected_at": "2026-12-21T09:30:00Z",
+        "content_hash": "633a4de404e2d8fa58cb4bdb968837068bb23e9f7688cbf1e5ec1670992cbe26",
+        "collections": ["evidence"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|evidence:cc0e7953900ee437c269d094155ce9989be64084af5ba39cda45f9a456ac16ed",
+      "label": "Evidence",
+      "properties": {
+        "kind": "test_report",
+        "source": "pytest",
+        "source_version": "8.3.4",
+        "locator": "github_actions/812345/junit.xml",
+        "collected_at": "2026-12-21T09:30:00Z",
+        "content_hash": "858e38374a6eb4684b4c2a699405026782801826779b7959c120a0577a297feb",
+        "collections": ["evidence"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|issue:github:7",
+      "label": "Issue",
+      "properties": {
+        "name": "#7",
+        "provider": "github",
+        "number": 7,
+        "title": "Replace MD5 password hashing",
+        "state": "closed",
+        "created_at": "2026-12-20T10:00:00Z",
+        "closed_at": "2026-12-21T09:01:00Z",
+        "url": "https://github.com/example/demo-auth/issues/7",
+        "collections": ["issues"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+      "label": "Commit",
+      "properties": {
+        "commit_hash": "e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+        "parent_hashes": [],
+        "authored_at": "2026-12-20T09:00:00Z",
+        "committed_at": "2026-12-20T09:00:00Z",
+        "collections": ["commits"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+      "label": "Commit",
+      "properties": {
+        "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+        "parent_hashes": ["e0575773826e22cf75a0b9a0d4ac66b5d460c47c"],
+        "authored_at": "2026-12-21T09:00:00Z",
+        "committed_at": "2026-12-21T09:00:00Z",
+        "collections": ["commits"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|package:pypi:requests",
+      "label": "Package",
+      "properties": {
+        "ecosystem": "pypi",
+        "name": "requests",
+        "collections": ["dependencies"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex",
+      "label": "Test",
+      "properties": {
+        "name": "test_hash_is_hex",
+        "node_id": "tests/test_auth.py::test_hash_is_hex",
+        "framework": "pytest",
+        "is_parameterized": false,
+        "markers": [],
+        "file_path": "tests/test_auth.py",
+        "collections": ["tests"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "demo-auth|ci_run:github_actions:812345:1",
+      "label": "CIRun",
+      "properties": {
+        "name": "tests",
+        "provider": "github_actions",
+        "run_id": "812345",
+        "attempt": 1,
+        "commit_hash": "3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+        "status": "passed",
+        "started_at": "2026-12-21T09:10:00Z",
+        "finished_at": "2026-12-21T09:12:00Z",
+        "url": "https://github.com/example/demo-auth/actions/runs/812345",
+        "collections": ["ci_runs"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "uid": "CONTAINS|demo-auth|demo-auth|file:auth.py",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth",
+      "target_uid": "demo-auth|file:auth.py",
+      "properties": {"file_path": "auth.py", "collections": ["files"], "extractors": ["evomind-code-extractor"]}
+    },
+    {
+      "uid": "CONTAINS|demo-auth|demo-auth|file:legacy.py",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth",
+      "target_uid": "demo-auth|file:legacy.py",
+      "properties": {"file_path": "legacy.py", "collections": ["files"], "extractors": ["evomind-code-extractor"]}
+    },
+    {
+      "uid": "CONTAINS|demo-auth|demo-auth|file:requirements.txt",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth",
+      "target_uid": "demo-auth|file:requirements.txt",
+      "properties": {
+        "file_path": "requirements.txt",
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "CONTAINS|demo-auth|demo-auth|file:tests/test_auth.py",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth",
+      "target_uid": "demo-auth|file:tests/test_auth.py",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "collections": ["files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:auth.py|demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:auth.py",
+      "target_uid": "demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+      "properties": {
+        "file_path": "auth.py",
+        "lines": [0],
+        "locations": ["0:0-5:0"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:auth.py|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:auth.py",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "auth.py",
+        "lines": [3],
+        "locations": ["3:0-4:54"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:legacy.py|demo-auth|entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:legacy.py",
+      "target_uid": "demo-auth|entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+      "properties": {
+        "file_path": "legacy.py",
+        "lines": [0],
+        "locations": ["0:0-2:0"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:legacy.py|demo-auth|entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:legacy.py",
+      "target_uid": "demo-auth|entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+      "properties": {
+        "file_path": "legacy.py",
+        "lines": [0],
+        "locations": ["0:0-1:8"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:tests/test_auth.py|demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:tests/test_auth.py",
+      "target_uid": "demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "lines": [0],
+        "locations": ["0:0-5:0"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "DEFINES|demo-auth|file:tests/test_auth.py|demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "type": "DEFINES",
+      "source_uid": "demo-auth|file:tests/test_auth.py",
+      "target_uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "lines": [3],
+        "locations": ["3:0-4:51"],
+        "collections": ["entities", "files"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "IMPORTS|demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4|demo-auth|external:hashlib",
+      "type": "IMPORTS",
+      "source_uid": "demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+      "target_uid": "demo-auth|external:hashlib",
+      "properties": {
+        "file_path": "auth.py",
+        "lines": [0],
+        "locations": ["0:0-0:14"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "CONTAINS|demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth|entity:6d0dde1dd4ab8a5e5d94469df36aeb381a8bf829093ca1da2331f6313faceed4",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "auth.py",
+        "lines": [3],
+        "locations": ["3:0-4:54"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "ABOUT|demo-auth|claim:675cd97e141706772188dfb23ec5e6c0e49ba613937607a7051231199c4c3f48|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "ABOUT",
+      "source_uid": "demo-auth|claim:675cd97e141706772188dfb23ec5e6c0e49ba613937607a7051231199c4c3f48",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "auth.py",
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "ABOUT|demo-auth|claim:8873191783d900eed720d76676616a43542f89cf240e27486c770fb50641588b|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "ABOUT",
+      "source_uid": "demo-auth|claim:8873191783d900eed720d76676616a43542f89cf240e27486c770fb50641588b",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "auth.py",
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "CONTAINS|demo-auth|entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002|demo-auth|entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth|entity:64403f92bc9c4c1640461c0c0f5c30f419e0f4569e4c3befc11604e7d7be8002",
+      "target_uid": "demo-auth|entity:0327b424cb0ae84c83cf1823fa8fec7826c6b2ca65dc73cfdaffce18c27f0042",
+      "properties": {
+        "file_path": "legacy.py",
+        "lines": [0],
+        "locations": ["0:0-1:8"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "IMPORTS|demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "IMPORTS",
+      "source_uid": "demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "lines": [0],
+        "locations": ["0:0-0:30"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "CONTAINS|demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84|demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "type": "CONTAINS",
+      "source_uid": "demo-auth|entity:7f574023a462ea9132dfdab9e1f6cbd6fb072adeacb84a939ad8d7b86cfa5b84",
+      "target_uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "lines": [3],
+        "locations": ["3:0-4:51"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "ABOUT|demo-auth|claim:938dd49c728d8d4d21f7f008429123a02fba8c8908f16144ee2454e65a6ffd0b|demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "type": "ABOUT",
+      "source_uid": "demo-auth|claim:938dd49c728d8d4d21f7f008429123a02fba8c8908f16144ee2454e65a6ffd0b",
+      "target_uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "CALLS|demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "CALLS",
+      "source_uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "file_path": "tests/test_auth.py",
+        "lines": [4],
+        "locations": ["4:15-4:44"],
+        "collections": ["entities", "relationships"],
+        "extractors": ["evomind-code-extractor"]
+      }
+    },
+    {
+      "uid": "MODIFIES|demo-auth|commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c|demo-auth|file:auth.py",
+      "type": "MODIFIES",
+      "source_uid": "demo-auth|commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+      "target_uid": "demo-auth|file:auth.py",
+      "properties": {
+        "change_type": "added",
+        "previous_path": null,
+        "collections": ["commits", "files"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "MODIFIES|demo-auth|commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c|demo-auth|file:requirements.txt",
+      "type": "MODIFIES",
+      "source_uid": "demo-auth|commit:e0575773826e22cf75a0b9a0d4ac66b5d460c47c",
+      "target_uid": "demo-auth|file:requirements.txt",
+      "properties": {
+        "change_type": "added",
+        "previous_path": null,
+        "collections": ["commits", "files"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "MODIFIES|demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8|demo-auth|file:auth.py",
+      "type": "MODIFIES",
+      "source_uid": "demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+      "target_uid": "demo-auth|file:auth.py",
+      "properties": {
+        "change_type": "modified",
+        "previous_path": null,
+        "collections": ["commits", "files"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "MODIFIES|demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8|demo-auth|file:legacy.py",
+      "type": "MODIFIES",
+      "source_uid": "demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+      "target_uid": "demo-auth|file:legacy.py",
+      "properties": {
+        "change_type": "added",
+        "previous_path": null,
+        "collections": ["commits", "files"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "MODIFIES|demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8|demo-auth|file:tests/test_auth.py",
+      "type": "MODIFIES",
+      "source_uid": "demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+      "target_uid": "demo-auth|file:tests/test_auth.py",
+      "properties": {
+        "change_type": "added",
+        "previous_path": null,
+        "collections": ["commits", "files"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "FIXES|demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8|demo-auth|issue:github:7",
+      "type": "FIXES",
+      "source_uid": "demo-auth|commit:3f6adfcb41cc4d6105ef8b6fefd585e7db1fdfd8",
+      "target_uid": "demo-auth|issue:github:7",
+      "properties": {"collections": ["commits", "issues"], "extractors": ["evomind-evidence-collector"]}
+    },
+    {
+      "uid": "DEPENDS_ON|demo-auth|demo-auth|package:pypi:requests",
+      "type": "DEPENDS_ON",
+      "source_uid": "demo-auth",
+      "target_uid": "demo-auth|package:pypi:requests",
+      "properties": {
+        "version_specifiers": [">=2.31"],
+        "groups": ["runtime"],
+        "record_ids": ["dependency:c2a2019b57942baf654c89e0a0b247a38c0506b3bd6a8a4512af9111d625a743"],
+        "file_path": "requirements.txt",
+        "lines": [0],
+        "locations": ["0:0-0:14"],
+        "collections": ["dependencies"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "ABOUT|demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex|demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "type": "ABOUT",
+      "source_uid": "demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex",
+      "target_uid": "demo-auth|entity:49a500168d9ec820b927465563f3d4d48a4404bfa9ebcc7ee1f89f085d94f355",
+      "properties": {"collections": ["entities", "tests"], "extractors": ["evomind-evidence-collector"]}
+    },
+    {
+      "uid": "TESTS|demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex|demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "type": "TESTS",
+      "source_uid": "demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex",
+      "target_uid": "demo-auth|entity:1f96109e1eda7b9c28fa3494743b01b2813d56faaae79c7441f49f4ec3a8bdf1",
+      "properties": {
+        "methods": ["coverage"],
+        "evidence_uids": ["demo-auth|evidence:855baf2b967fdec8fb181f4cfecad2d6e381e1339ec6090fba6721d29f586f27"],
+        "collections": ["entities", "test_mappings", "tests"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    },
+    {
+      "uid": "OBSERVED_IN|demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex|demo-auth|ci_run:github_actions:812345:1",
+      "type": "OBSERVED_IN",
+      "source_uid": "demo-auth|test:pytest:tests/test_auth.py::test_hash_is_hex",
+      "target_uid": "demo-auth|ci_run:github_actions:812345:1",
+      "properties": {
+        "outcome": "passed",
+        "passed_count": 1,
+        "failed_count": 0,
+        "error_count": 0,
+        "skipped_count": 0,
+        "xfailed_count": 0,
+        "xpassed_count": 0,
+        "max_attempt": 1,
+        "duration_ms": 3,
+        "evidence_uids": ["demo-auth|evidence:cc0e7953900ee437c269d094155ce9989be64084af5ba39cda45f9a456ac16ed"],
+        "collections": ["ci_runs", "test_results", "tests"],
+        "extractors": ["evomind-evidence-collector"]
+      }
+    }
+  ]
+}
