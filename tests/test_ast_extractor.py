@@ -118,7 +118,38 @@ def test_does_not_create_inheritance_target_for_unknown_base() -> None:
     result = _extract("class Child(ExternalBase):\n    pass\n")
 
     assert _entities(result, "class")[0].attributes["base_names"] == ["ExternalBase"]
-    assert _relationships(result, "INHERITS") == []
+    inheritance = _relationships(result, "INHERITS")
+    assert len(inheritance) == 1
+    assert inheritance[0].attributes["base_name"] == "ExternalBase"
+    assert inheritance[0].target_entity_id is None
+    assert inheritance[0].resolution_status == "unresolved"
+
+
+def test_extracts_each_recognized_base_with_source_evidence() -> None:
+    result = _extract(
+        "class First:\n    pass\n"
+        "class Second:\n    pass\n"
+        "class Child(First, module.Second, Generic[T]):\n    pass\n"
+    )
+
+    inheritance = _relationships(result, "INHERITS")
+    assert [relationship.attributes["base_name"] for relationship in inheritance] == [
+        "First",
+        "module.Second",
+        "Generic",
+    ]
+    assert inheritance[0].resolution_status == "resolved"
+    assert inheritance[0].target_entity_id == _entities(result, "class")[0].id
+    child_id = _entities(result, "class")[2].id
+    assert all(
+        relationship.source_entity_id == child_id for relationship in inheritance
+    )
+    assert all(relationship.source_range for relationship in inheritance)
+    assert all(
+        relationship.resolution_status == "unresolved"
+        and relationship.target_entity_id is None
+        for relationship in inheritance[1:]
+    )
 
 
 def test_identifies_methods_and_preserves_owning_class() -> None:
