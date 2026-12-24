@@ -431,12 +431,13 @@ def extract_code_entities(
     ``file_path`` is expected to be repository-relative. Locations use
     zero-based Tree-sitter coordinates with exclusive end positions. Calls and
     imports remain unresolved unless their targets can be established safely;
-    calls are conservatively left unresolved, and local inheritance edges are
-    emitted only when a unique preceding class definition in the same scope
-    matches the base name. Entity IDs use file path, type, qualified name, and
-    an occurrence index for duplicate identities. That index is assigned in
-    source traversal order, so inserting a preceding duplicate can change the
-    IDs of later duplicates.
+    calls are conservatively left unresolved. Every recognized class base
+    produces an inheritance relationship; local bases are resolved when a
+    unique preceding class definition in the same scope matches, and other
+    bases remain unresolved for repository-level resolution. Entity IDs use
+    file path, type, qualified name, and an occurrence index for duplicate
+    identities. That index is assigned in source traversal order, so inserting
+    a preceding duplicate can change the IDs of later duplicates.
     """
     if parse_result.language != "python":
         raise ValueError(
@@ -610,7 +611,7 @@ def extract_code_entities(
             entities.append(class_entity)
             class_records.append(_ClassRecord(class_entity, scope.id))
             for base in bases:
-                if base.type == "identifier" and not base.is_missing:
+                if _base_name(base) is not None:
                     pending_inheritances.append(
                         _PendingInheritance(class_entity, scope.id, base)
                     )
@@ -701,7 +702,9 @@ def extract_code_entities(
     walk(root_node, module_entity)
 
     for pending in pending_inheritances:
-        base_name = _node_string(pending.base_node)
+        base_name = _base_name(pending.base_node)
+        if base_name is None:
+            continue
         derived_position = (
             pending.derived.start_line,
             pending.derived.start_column,
@@ -714,15 +717,22 @@ def extract_code_entities(
             and record.entity.id != pending.derived.id
             and (record.entity.start_line, record.entity.start_column) < derived_position
         ]
-        if len(candidates) == 1:
-            add_relationship(
-                "INHERITS",
-                pending.derived,
-                candidates[0],
-                pending.base_node,
-                {"base_name": base_name},
-                "resolved",
-            )
+        target = candidates[0] if len(candidates) == 1 else None
+        status: ResolutionStatus = (
+            "resolved"
+            if target is not None
+            else "ambiguous"
+            if len(candidates) > 1
+            else "unresolved"
+        )
+        add_relationship(
+            "INHERITS",
+            pending.derived,
+            target,
+            pending.base_node,
+            {"base_name": base_name},
+            status,
+        )
 
     class_names = {record.entity.name for record in class_records}
     for pending in pending_calls:

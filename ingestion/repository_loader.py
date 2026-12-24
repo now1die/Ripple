@@ -1,4 +1,4 @@
-"""Load tracked file contents from a Git working tree."""
+"""Load repository snapshots from committed Git trees."""
 
 from __future__ import annotations
 
@@ -16,10 +16,51 @@ class RepositoryLoadError(Exception):
 class GitCommandError(RepositoryLoadError):
     """Raised when a Git command fails."""
 
-    def __init__(self, command: Sequence[str], details: str) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        details: str,
+        returncode: int | None = None,
+    ) -> None:
         self.command = tuple(command)
         self.details = details
+        self.returncode = returncode
         super().__init__(f"Git command {' '.join(command)!r} failed: {details}")
+
+
+class NoCommitError(RepositoryLoadError):
+    """Raised when HEAD does not identify a committed tree."""
+
+    def __init__(self, path: str, details: str) -> None:
+        self.path = path
+        self.details = details
+        super().__init__(f"Repository at {path!r} has no commit at HEAD: {details}")
+
+
+class UnsupportedSubmoduleError(RepositoryLoadError):
+    """Raised when a committed tree contains a submodule gitlink."""
+
+    def __init__(self, path: str, commit_hash: str, object_id: str) -> None:
+        self.path = path
+        self.commit_hash = commit_hash
+        self.object_id = object_id
+        super().__init__(
+            f"Committed submodule at {path!r} in {commit_hash} is unsupported "
+            f"(gitlink {object_id})."
+        )
+
+
+class UnsupportedSymbolicLinkError(RepositoryLoadError):
+    """Raised when a committed tree contains a symbolic link."""
+
+    def __init__(self, path: str, commit_hash: str, object_id: str) -> None:
+        self.path = path
+        self.commit_hash = commit_hash
+        self.object_id = object_id
+        super().__init__(
+            f"Committed symbolic link at {path!r} in {commit_hash} is unsupported "
+            f"(blob {object_id})."
+        )
 
 
 class UnreadableFileError(RepositoryLoadError):
@@ -33,35 +74,159 @@ class UnreadableFileError(RepositoryLoadError):
 
 @dataclass(frozen=True)
 class RepositorySnapshot:
-    """A repository's current commit and tracked working-tree file contents."""
+    """A committed repository tree and its tracked file contents."""
 
     commit_hash: str
     files: dict[str, bytes]
 
 
-def _run_git(repository_path: Path, *arguments: str) -> bytes:
+def _run_git(
+    repository_path: Path,
+    *arguments: str,
+    input_data: bytes | None = None,
+) -> bytes:
     command = ("git", "-C", str(repository_path), *arguments)
     try:
         result = subprocess.run(
             command,
             check=True,
             capture_output=True,
+            input=input_data,
         )
     except subprocess.CalledProcessError as error:
         details = error.stderr.decode(errors="replace").strip()
         if not details:
             details = f"exited with status {error.returncode}"
-        raise GitCommandError(command, details) from error
+        raise GitCommandError(command, details, error.returncode) from error
     except OSError as error:
         raise GitCommandError(command, str(error)) from error
     return result.stdout
 
 
-def load_repository(repository_path: str | Path) -> RepositorySnapshot:
-    """Load every tracked file from a valid Git working tree.
+def _tree_blob_entries(
+    tree_output: bytes,
+    commit_hash: str,
+) -> list[tuple[str, bytes]]:
+    entries: list[tuple[str, bytes]] = []
+    for record in tree_output.split(b"\0"):
+        if not record:
+            continue
+        metadata, separator, raw_path = record.partition(b"\t")
+        fields = metadata.split()
+        if not separator or len(fields) != 3:
+            raise RepositoryLoadError(
+                f"Could not parse git ls-tree output for commit {commit_hash}."
+            )
 
-    File contents are returned as bytes so the loader does not make assumptions
-    about a file's language or text encoding.
+        mode, object_type, object_id = fields
+        path = os.fsdecode(raw_path)
+        if mode == b"160000" or object_type == b"commit":
+            raise UnsupportedSubmoduleError(
+                path,
+                commit_hash,
+                object_id.decode("ascii", errors="replace"),
+            )
+        if mode == b"120000":
+            raise UnsupportedSymbolicLinkError(
+                path,
+                commit_hash,
+                object_id.decode("ascii", errors="replace"),
+            )
+        if object_type != b"blob":
+            raise RepositoryLoadError(
+                f"Unsupported Git tree entry type {object_type!r} "
+                f"for {path!r} in commit {commit_hash}."
+            )
+        entries.append((path, object_id))
+    return entries
+
+
+def _read_tree_blobs(
+    repository_path: Path,
+    entries: list[tuple[str, bytes]],
+) -> dict[str, bytes]:
+    if not entries:
+        return {}
+
+    object_ids = [object_id for _, object_id in entries]
+    output = _run_git(
+        repository_path,
+        "cat-file",
+        "--batch",
+        input_data=b"".join(object_id + b"\n" for object_id in object_ids),
+    )
+
+    files: dict[str, bytes] = {}
+    offset = 0
+    for path, object_id in entries:
+        header_end = output.find(b"\n", offset)
+        if header_end < 0:
+            raise UnreadableFileError(
+                path,
+                f"Git cat-file returned an incomplete header for blob "
+                f"{object_id.decode('ascii', errors='replace')}.",
+            )
+        header = output[offset:header_end].split()
+        if len(header) == 2 and header[0] == object_id and header[1] == b"missing":
+            raise UnreadableFileError(
+                path,
+                f"Git blob {object_id.decode('ascii', errors='replace')} "
+                "is missing from the committed object database.",
+            )
+        if len(header) != 3 or header[0] != object_id or header[1] != b"blob":
+            raise UnreadableFileError(
+                path,
+                f"Unexpected Git cat-file response for blob "
+                f"{object_id.decode('ascii', errors='replace')}.",
+            )
+        try:
+            content_size = int(header[2])
+        except ValueError as error:
+            raise UnreadableFileError(
+                path,
+                f"Invalid Git blob size {header[2]!r} for "
+                f"{object_id.decode('ascii', errors='replace')}.",
+            ) from error
+
+        content_start = header_end + 1
+        content_end = content_start + content_size
+        if (
+            content_size < 0
+            or content_end >= len(output)
+            or output[content_end : content_end + 1] != b"\n"
+        ):
+            raise UnreadableFileError(
+                path,
+                f"Incomplete Git blob {object_id.decode('ascii', errors='replace')}.",
+            )
+        files[path] = output[content_start:content_end]
+        offset = content_end + 1
+
+    if offset != len(output):
+        raise RepositoryLoadError("Unexpected trailing output from git cat-file.")
+    return files
+
+
+def _is_unborn_repository(repository_path: Path) -> bool:
+    try:
+        head_ref = os.fsdecode(
+            _run_git(repository_path, "symbolic-ref", "--quiet", "HEAD")
+        ).strip()
+    except GitCommandError:
+        return False
+
+    try:
+        _run_git(repository_path, "show-ref", "--verify", "--quiet", head_ref)
+    except GitCommandError as error:
+        return error.returncode == 1
+    return False
+
+
+def load_repository(repository_path: str | Path) -> RepositorySnapshot:
+    """Load every blob from the committed HEAD tree of a valid Git working tree.
+
+    Tree entries and blob contents are read from the same commit object, so
+    staged or working-tree changes do not affect the returned snapshot.
     """
     root = Path(repository_path)
     if not root.exists():
@@ -73,18 +238,28 @@ def load_repository(repository_path: str | Path) -> RepositorySnapshot:
     if is_working_tree.strip() != b"true":
         raise RepositoryLoadError(f"Path is not a Git working tree: {root}")
 
-    commit_hash = _run_git(root, "rev-parse", "HEAD").decode("ascii").strip()
-    tracked_paths = _run_git(root, "ls-files", "-z").split(b"\0")
+    try:
+        commit_hash = (
+            _run_git(root, "rev-parse", "--verify", "HEAD^{commit}")
+            .decode("ascii")
+            .strip()
+        )
+    except GitCommandError as error:
+        if _is_unborn_repository(root):
+            raise NoCommitError(str(root), error.details) from error
+        raise
+    if not commit_hash:
+        raise NoCommitError(str(root), "Git returned an empty commit identifier.")
 
-    files: dict[str, bytes] = {}
-    for raw_path in tracked_paths:
-        if not raw_path:
-            continue
-        relative_path = os.fsdecode(raw_path)
-        file_path = root.joinpath(*relative_path.split("/"))
-        try:
-            files[relative_path] = file_path.read_bytes()
-        except OSError as error:
-            raise UnreadableFileError(relative_path, str(error)) from error
+    tree_output = _run_git(
+        root,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        commit_hash,
+    )
+    entries = _tree_blob_entries(tree_output, commit_hash)
+    files = _read_tree_blobs(root, entries)
 
     return RepositorySnapshot(commit_hash=commit_hash, files=files)
