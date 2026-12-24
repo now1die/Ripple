@@ -16,8 +16,9 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 
 from extraction.ast_extractor import CodeEntity, Relationship
-from graph.model import GraphEdge, GraphNode, GraphSnapshot, PropertyValue
-from graph.schema import ENTITY_LABELS, node_uid, validate_repository_name
+from knowledge_graph.entity_ids import file_uid, node_uid, validate_repository_name
+from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot, PropertyValue
+from knowledge_graph.schema import ENTITY_LABELS
 from ingestion.pipeline import RepositoryAnalysisResult
 
 _EXTRACTOR = "tree-sitter-python"
@@ -47,7 +48,7 @@ def _entity_properties(entity: CodeEntity) -> dict[str, PropertyValue]:
         "start_line": entity.start_line,
         "end_line": entity.end_line,
         "source_hash": hashlib.sha256(entity.source_range).hexdigest(),
-        "extractor": _EXTRACTOR,
+        "extractors": [_EXTRACTOR],
     }
     if entity.type != "module":
         properties["decorators"] = [
@@ -113,10 +114,10 @@ def build_snapshot(
 
     for file in analysis.files:
         path = _text(file.file_path)
-        file_uid = node_uid(repository, f"file:{path}")
+        uid_of_file = file_uid(repository, path)
         extraction = file.extraction_result
-        nodes[file_uid] = GraphNode(
-            file_uid,
+        nodes[uid_of_file] = GraphNode(
+            uid_of_file,
             "File",
             {
                 "name": PurePosixPath(path).name,
@@ -127,9 +128,10 @@ def build_snapshot(
                 "has_syntax_error": (
                     extraction.parse_status.has_error if extraction else None
                 ),
+                "extractors": ["git"],
             },
         )
-        edge_lines[("CONTAINS", repository, file_uid)] = []
+        edge_lines[("CONTAINS", repository, uid_of_file)] = []
         if extraction is None:
             continue
         for entity in extraction.entities:
@@ -137,8 +139,7 @@ def build_snapshot(
             nodes[uid] = GraphNode(
                 uid, ENTITY_LABELS[entity.type], _entity_properties(entity)
             )
-            if entity.type == "module":
-                edge_lines[("DEFINES", file_uid, uid)] = []
+            edge_lines[("DEFINES", uid_of_file, uid)].append(entity.start_line)
 
     local_names = _local_top_level_names([file.file_path for file in analysis.files])
     for extraction in analysis.extraction_results:
@@ -170,6 +171,7 @@ def build_snapshot(
                             "name": module,
                             "is_standard_library": module.split(".")[0]
                             in sys.stdlib_module_names,
+                            "extractors": [_EXTRACTOR],
                         },
                     )
                     edge_lines[("IMPORTS", source_uid, target_uid)].append(line)
@@ -210,7 +212,8 @@ def build_snapshot(
                 "target_name": target,
                 "status": status,
                 "lines": sorted(lines),
-                "extractor": _EXTRACTOR,
+                "file_path": nodes[source_uid].properties["file_path"],
+                "extractors": [_EXTRACTOR],
             },
         )
         edge_lines[("ABOUT", uid, source_uid)] = []
@@ -224,7 +227,14 @@ def build_snapshot(
                 edge_type,
                 source_uid,
                 target_uid,
-                {"lines": sorted(lines), "extractor": _EXTRACTOR},
+                {
+                    # The fact was observed in the file of its source node.
+                    "file_path": nodes[
+                        target_uid if source_uid == repository else source_uid
+                    ].properties["file_path"],
+                    "lines": sorted(lines),
+                    "extractors": ["git" if source_uid == repository else _EXTRACTOR],
+                },
             )
             for (edge_type, source_uid, target_uid), lines in edge_lines.items()
         ),

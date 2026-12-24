@@ -14,10 +14,18 @@ import pytest
 
 neo4j = pytest.importorskip("neo4j")
 
-from graph.ingest import IngestError, snapshot_repository, store_snapshot  # noqa: E402
-from graph.model import GraphEdge, GraphNode, GraphSnapshot  # noqa: E402
-from graph.store import FactIds, GraphStore, GraphStoreError, StoredCommit  # noqa: E402
-from tests.test_graph_builder import _git, _snapshot  # noqa: E402
+from knowledge_graph.entity_ids import commit_uid  # noqa: E402
+from knowledge_graph.graph_queries import GraphQueries  # noqa: E402
+from knowledge_graph.graph_store import GraphStore  # noqa: E402
+from knowledge_graph.ingest import IngestError, snapshot_repository, store_snapshot  # noqa: E402
+from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot  # noqa: E402
+from knowledge_graph.versioning import (  # noqa: E402
+    FactIds,
+    GraphStoreError,
+    SnapshotHistory,
+    StoredCommit,
+)
+from tests.test_graph_normalization import _git, _snapshot  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("NEO4J_TEST_URI"), reason="NEO4J_TEST_URI is not set"
@@ -42,11 +50,21 @@ def store(driver: neo4j.Driver) -> GraphStore:
 
 
 @pytest.fixture
+def history(driver: neo4j.Driver) -> SnapshotHistory:
+    return SnapshotHistory(driver)
+
+
+@pytest.fixture
+def queries(driver: neo4j.Driver) -> GraphQueries:
+    return GraphQueries(driver)
+
+
+@pytest.fixture
 def name(driver: neo4j.Driver) -> Iterator[str]:
     name = f"evomind-test-{uuid.uuid4().hex}"
     yield name
     driver.execute_query(
-        "MATCH (n) WHERE (n:GraphNode OR n:Commit) AND n.repository = $name "
+        "MATCH (n) WHERE n:GraphNode AND n.repository = $name "
         "DETACH DELETE n",
         name=name,
     )
@@ -55,13 +73,18 @@ def name(driver: neo4j.Driver) -> Iterator[str]:
 
 def _facts(snapshot: GraphSnapshot) -> FactIds:
     return FactIds(
-        frozenset(node.uid for node in snapshot.nodes),
+        frozenset(node.uid for node in snapshot.nodes)
+        | {commit_uid(snapshot.repository, snapshot.commit_hash)},
         frozenset(edge.uid for edge in snapshot.edges),
     )
 
 
 def test_every_stored_commit_can_be_read_back(
-    tmp_path: Path, store: GraphStore, driver: neo4j.Driver, name: str
+    tmp_path: Path,
+    store: GraphStore,
+    history: SnapshotHistory,
+    driver: neo4j.Driver,
+    name: str,
 ) -> None:
     path = tmp_path / "r"
     helper = "def helper(): pass\n"
@@ -77,8 +100,20 @@ def test_every_stored_commit_can_be_read_back(
         assert stored == StoredCommit(snapshot.commit_hash, sequence)
         snapshots.append(snapshot)
 
+    # Commits are events, so earlier ones stay visible at later commits.
+    commits: frozenset[str] = frozenset()
     for snapshot in snapshots:
-        assert store.facts_at(name, snapshot.commit_hash) == _facts(snapshot)
+        expected = _facts(snapshot)
+        commits |= {commit_uid(name, snapshot.commit_hash)}
+        assert history.facts_at(name, snapshot.commit_hash) == FactIds(
+            expected.nodes | commits, expected.edges
+        )
+    assert [c.commit_hash for c in history.commits(name)] == [
+        s.commit_hash for s in snapshots
+    ]
+    changes = history.compare(name, snapshots[0].commit_hash, snapshots[1].commit_hash)
+    assert changes.removed.edges == _facts(snapshots[0]).edges - _facts(snapshots[1]).edges
+    assert changes.added.edges == _facts(snapshots[1]).edges - _facts(snapshots[0]).edges
 
     records, _, _ = driver.execute_query(
         "MATCH (f:Function {repository: $name})<-[c:CALLS]-(:Module) "
@@ -112,7 +147,7 @@ def test_storing_the_same_commit_again_changes_nothing(
 
 
 def test_facts_dropped_when_rewriting_a_commit_are_not_valid_at_it(
-    store: GraphStore, name: str
+    store: GraphStore, history: SnapshotHistory, name: str
 ) -> None:
     node = GraphNode(f"{name}|x", "Test")
     empty = GraphSnapshot(name, "a" * 40, (), ())
@@ -120,7 +155,7 @@ def test_facts_dropped_when_rewriting_a_commit_are_not_valid_at_it(
 
     store.write(empty, latest)
 
-    assert store.facts_at(name, "a" * 40) == _facts(empty)
+    assert history.facts_at(name, "a" * 40) == _facts(empty)
 
 
 def test_refuses_commits_out_of_history_order(
@@ -136,7 +171,9 @@ def test_refuses_commits_out_of_history_order(
         store_snapshot(snapshot_repository(path, name), path, store)
 
 
-def test_refuses_a_stale_write_and_rolls_back(store: GraphStore, name: str) -> None:
+def test_refuses_a_stale_write_and_rolls_back(
+    store: GraphStore, history: SnapshotHistory, name: str
+) -> None:
     first = GraphSnapshot(name, "a" * 40, (GraphNode(f"{name}|x", "Test"),), ())
     latest = store.write(first, None)
 
@@ -150,17 +187,113 @@ def test_refuses_a_stale_write_and_rolls_back(store: GraphStore, name: str) -> N
         )
 
     assert store.latest_commit(name) == latest
-    assert store.facts_at(name, "a" * 40) == _facts(first)
+    assert history.facts_at(name, "a" * 40) == _facts(first)
 
 
-def test_stores_added_test_and_evidence_facts(
-    tmp_path: Path, store: GraphStore, name: str
+def test_refuses_to_store_an_older_commit_again(store: GraphStore, name: str) -> None:
+    first = GraphSnapshot(name, "a" * 40, (), ())
+    latest = store.write(first, None)
+    latest = store.write(GraphSnapshot(name, "b" * 40, (), ()), latest)
+
+    with pytest.raises(GraphStoreError, match="already stored"):
+        store.write(first, latest)
+
+
+def test_queries_describe_the_requested_commit(
+    tmp_path: Path, store: GraphStore, queries: GraphQueries, name: str
 ) -> None:
-    base = _snapshot(tmp_path / "r", {"a.py": "def f(): pass\n"}, name)
+    path = tmp_path / "r"
+    first = _snapshot(
+        path,
+        {"a.py": "def f(): pass\n", "b.py": "from a import f\ndef g():\n  f()\n  x()\n"},
+        name,
+    )
+    store_snapshot(first, path, store)
+    second = _snapshot(path, {"b.py": "\ndef g(): pass\n"}, name)
+    store_snapshot(second, path, store)
+
+    [function] = queries.find(name, "a.f", "Function")
+    [caller] = queries.find(name, "g")
+    assert (function["file_path"], function["start_line"]) == ("a.py", 0)
+    assert {n["label"] for n in queries.find(name, "a.py")} >= {"File", "Module"}
+    assert queries.find(name, "no.such.name") == []
+
+    def callers(commit_hash: str | None = None) -> list[str]:
+        nodes = queries.related(
+            name, function["uid"], "CALLS", incoming=True, commit_hash=commit_hash
+        )
+        return [node["qualified_name"] for node in nodes]
+
+    assert callers(first.commit_hash) == ["b.g"]
+    assert callers() == []
+    assert {n["name"] for n in queries.related(name, name, "CONTAINS")} == {
+        "a.py", "b.py",
+    }
+
+    def claims(commit_hash: str | None = None) -> list[str]:
+        nodes = queries.find(name, label="CandidateClaim", commit_hash=commit_hash)
+        return [node["target_name"] for node in nodes]
+
+    assert claims(first.commit_hash) == ["x"]
+    assert claims() == []
+
+    assert queries.provenance(name, "CALLS", caller["uid"], function["uid"]) == {
+        "file_path": "b.py",
+        "lines": [2],
+        "extractors": ["tree-sitter-python"],
+        "last_seen_commit": first.commit_hash,
+        "valid": [[first.commit_hash, second.commit_hash]],
+        "evidence": [],
+    }
+    with pytest.raises(GraphStoreError, match="not in the graph"):
+        queries.find(name, "g", commit_hash="f" * 40)
+
+
+def test_tests_evidence_and_events_are_stored_and_traceable(
+    tmp_path: Path, store: GraphStore, queries: GraphQueries, name: str
+) -> None:
+    path = tmp_path / "r"
+    base = _snapshot(path, {"a.py": "def f(): pass\n"}, name)
     function = next(node for node in base.nodes if node.label == "Function")
+    file = next(node for node in base.nodes if node.label == "File")
     test = GraphNode(f"{name}|test:t", "Test", {"name": "t"})
-    snapshot = base.with_facts([test], [GraphEdge("TESTS", test.uid, function.uid)])
+    run = GraphNode(f"{name}|ci:1", "CIRun", {"name": "ci-1", "status": "passed"})
+    issue = GraphNode(f"{name}|issue:1", "Issue", {"name": "#1"})
+    evidence = GraphNode(
+        f"{name}|evidence:1", "Evidence", {"source": "coverage", "name": "cov"}
+    )
+    author = GraphNode(commit_uid(name, base.commit_hash), "Commit", {"author": "a"})
+    old = GraphNode(commit_uid(name, "0" * 40), "Commit", {"author": "b"})
+    store_snapshot(
+        base.with_facts(
+            [test, run, issue, evidence, author, old],
+            [
+                GraphEdge(
+                    "TESTS", test.uid, function.uid, {"evidence_uids": [evidence.uid]}
+                ),
+                GraphEdge("SUPPORTED_BY", test.uid, evidence.uid),
+                GraphEdge("OBSERVED_IN", test.uid, run.uid),
+                GraphEdge("MODIFIES", author.uid, file.uid),
+                GraphEdge("MODIFIES", old.uid, file.uid),
+                GraphEdge("FIXES", old.uid, issue.uid),
+            ],
+        ),
+        path,
+        store,
+    )
+    # The next snapshot does not repeat any of those facts.
+    store_snapshot(_snapshot(path, {"a.py": "def f(): return 1\n"}, name), path, store)
 
-    store_snapshot(snapshot, tmp_path / "r", store)
+    def related(edge_type: str, uid: str, incoming: bool) -> list[str]:
+        nodes = queries.related(name, uid, edge_type, incoming=incoming)
+        return sorted(str(node.get("author") or node["name"]) for node in nodes)
 
-    assert store.facts_at(name, snapshot.commit_hash) == _facts(snapshot)
+    assert related("TESTS", function.uid, True) == []
+    assert related("SUPPORTED_BY", test.uid, False) == []
+    assert related("OBSERVED_IN", test.uid, False) == ["ci-1"]
+    assert related("MODIFIES", file.uid, True) == ["a", "b"]
+    assert related("FIXES", issue.uid, True) == ["b"]
+    assert len(queries.find(name, label="Commit")) == 3
+    trace = queries.provenance(name, "TESTS", test.uid, function.uid)
+    assert [node["source"] for node in trace["evidence"]] == ["coverage"]
+    assert trace["last_seen_commit"] == base.commit_hash

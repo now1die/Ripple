@@ -6,12 +6,13 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from graph.builder import build_snapshot
-from graph.model import GraphSnapshot
+from knowledge_graph.model import GraphSnapshot
+from knowledge_graph.normalization import build_snapshot
 from ingestion.pipeline import analyze_repository
 
 if TYPE_CHECKING:
-    from graph.store import GraphStore, StoredCommit
+    from knowledge_graph.graph_store import GraphStore
+    from knowledge_graph.versioning import StoredCommit
 
 
 class IngestError(Exception):

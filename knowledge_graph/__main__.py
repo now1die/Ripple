@@ -1,4 +1,4 @@
-"""Command line entry point: ``python -m graph <repository>``."""
+"""Command line entry point: ``python -m knowledge_graph <repository>``."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-from graph.ingest import IngestError, snapshot_repository, store_snapshot
-from graph.model import GraphSnapshot
+from knowledge_graph.ingest import IngestError, snapshot_repository, store_snapshot
+from knowledge_graph.model import GraphSnapshot
 from ingestion.pipeline import RepositoryAnalysisError
 from ingestion.repository_loader import RepositoryLoadError
 
@@ -23,10 +23,11 @@ def _store(snapshot: GraphSnapshot, repository_path: str) -> str:
     except ImportError as error:
         raise IngestError(
             "The Neo4j driver is missing; run "
-            "'pip install -r graph/requirements.txt'."
+            "'pip install -r knowledge_graph/requirements.txt'."
         ) from error
 
-    from graph.store import GraphStore, GraphStoreError
+    from knowledge_graph.graph_store import GraphStore
+    from knowledge_graph.versioning import GraphStoreError
 
     password = os.environ.get("NEO4J_PASSWORD")
     if not password:
@@ -45,12 +46,19 @@ def _store(snapshot: GraphSnapshot, repository_path: str) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """Build a repository's graph and optionally save it."""
     parser = argparse.ArgumentParser(
-        prog="python -m graph",
+        prog="python -m knowledge_graph",
         description="Build the knowledge graph of a repository's current commit.",
     )
     parser.add_argument("repository_path", help="path to the Git working tree")
     parser.add_argument(
         "--name", help="repository name in the graph (default: directory name)"
+    )
+    parser.add_argument(
+        "--facts",
+        type=Path,
+        action="append",
+        default=[],
+        help="add facts from another extractor's JSON file (repeatable)",
     )
     parser.add_argument("--json", type=Path, help="write the graph to this file")
     parser.add_argument(
@@ -63,6 +71,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         snapshot = snapshot_repository(arguments.repository_path, arguments.name)
+        for facts_path in arguments.facts:
+            try:
+                facts = json.loads(facts_path.read_text(encoding="utf-8"))
+                snapshot = snapshot.with_facts_from_dict(facts)
+            except ValueError as error:
+                raise IngestError(f"Could not use {facts_path}: {error}") from error
         print(f"Repository: {snapshot.repository}")
         print(f"Commit: {snapshot.commit_hash}")
         for title, names in (

@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from graph.__main__ import main
-from graph.ingest import IngestError, snapshot_repository
-from graph.model import GraphEdge, GraphNode, GraphSnapshot
+from knowledge_graph.__main__ import main
+from knowledge_graph.ingest import IngestError, snapshot_repository
+from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
 
 def _git(path: Path, *arguments: str) -> None:
@@ -68,7 +68,9 @@ def test_links_repository_files_and_entities(tmp_path: Path) -> None:
         {"a.py": "class A:\n  def m(self): pass\n", "README.md": "# Hi\n"},
     )
 
-    assert _edges(snapshot, "DEFINES") == {("a.py", "a")}
+    assert _edges(snapshot, "DEFINES") == {
+        ("a.py", "a"), ("a.py", "a.A"), ("a.py", "a.A.m"),
+    }
     assert _edges(snapshot, "CONTAINS") == {
         ("demo", "a.py"), ("demo", "README.md"), ("a", "a.A"), ("a.A", "a.A.m"),
     }
@@ -85,7 +87,9 @@ def test_resolved_relationships_are_facts_and_others_are_claims(tmp_path: Path) 
 
     assert _edges(snapshot, "CALLS") == {("b", "a.f")}
     calls = [edge for edge in snapshot.edges if edge.type == "CALLS"]
-    assert calls[0].properties["lines"] == [1, 2]
+    assert calls[0].properties == {
+        "file_path": "b.py", "lines": [1, 2], "extractors": ["tree-sitter-python"],
+    }
     assert _claims(snapshot) == {
         ("CALLS", "missing", "unresolved"),
         ("CALLS", "d", "ambiguous"),
@@ -160,12 +164,17 @@ def test_rejects_uncommitted_changes(tmp_path: Path) -> None:
     [
         ([GraphNode("demo|x", "Bogus")], [], "Unknown node label"),
         ([GraphNode("x", "Test")], [], "not prefixed"),
-        ([GraphNode("demo|x", "Test")] * 2, [], "Duplicate node"),
+        ([GraphNode("demo|x", "Test", {"uid": "y"})], [], "Reserved properties"),
+        ([GraphNode("demo|x", "Test"), GraphNode("demo|x", "File")], [],
+         "Conflicting labels"),
+        ([GraphNode("demo|x", "Test", {"name": n}) for n in "ab"], [],
+         "Conflicting values"),
+        ([GraphNode("demo|x", "Test")],
+         [GraphEdge("TESTS", "demo|x", "demo|x", {"evidence_uids": ["demo|x"]})],
+         "missing evidence"),
         ([], [GraphEdge("TESTS", "demo|x", "demo|y")], "missing endpoint"),
         ([GraphNode("demo|x", "Test")], [GraphEdge("BAD", "demo", "demo|x")],
          "Unknown edge type"),
-        ([GraphNode("demo|x", "Test")], [GraphEdge("TESTS", "demo", "demo|x")] * 2,
-         "Duplicate edge"),
     ],
 )
 def test_snapshot_rejects_inconsistent_facts(
@@ -175,6 +184,77 @@ def test_snapshot_rejects_inconsistent_facts(
 
     with pytest.raises(ValueError, match=message):
         empty.with_facts(nodes, edges)
+
+
+def test_snapshot_rejects_duplicates() -> None:
+    node = GraphNode("demo|x", "Test")
+    edge = GraphEdge("TESTS", "demo", "demo|x")
+
+    with pytest.raises(ValueError, match="Duplicate node"):
+        GraphSnapshot("demo", "0" * 40, (node, node), ())
+    with pytest.raises(ValueError, match="Duplicate edge"):
+        GraphSnapshot("demo", "0" * 40, (node,), (edge, edge))
+
+
+def test_same_fact_from_two_extractors_is_combined(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "r", {"a.py": "def f(): pass\nf()\n"})
+    call = next(edge for edge in snapshot.edges if edge.type == "CALLS")
+    evidence = GraphNode("demo|evidence:1", "Evidence", {"source": "coverage"})
+    again = GraphEdge(
+        "CALLS",
+        call.source_uid,
+        call.target_uid,
+        {"lines": [1, 7], "extractors": ["other"], "evidence_uids": [evidence.uid]},
+    )
+
+    merged = snapshot.with_facts([evidence], [again])
+
+    calls = [edge for edge in merged.edges if edge.type == "CALLS"]
+    assert [edge.properties for edge in calls] == [
+        {
+            "file_path": "a.py",
+            "lines": [1, 7],
+            "extractors": ["other", "tree-sitter-python"],
+            "evidence_uids": [evidence.uid],
+        }
+    ]
+
+
+def test_cli_adds_facts_from_json(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "r", {"a.py": "def f(): pass\n"})
+    function = next(node for node in snapshot.nodes if node.label == "Function")
+    test = GraphNode("demo|test:t", "Test", {"name": "t"})
+    extra = GraphSnapshot("demo", snapshot.commit_hash, (test,), ()).to_dict()
+    extra["edges"] = [
+        {"type": "TESTS", "source_uid": test.uid, "target_uid": function.uid}
+    ]
+    facts, output = tmp_path / "facts.json", tmp_path / "graph.json"
+    facts.write_text(json.dumps(extra))
+    arguments = [
+        str(tmp_path / "r"), "--name", "demo",
+        "--facts", str(facts), "--json", str(output),
+    ]
+
+    assert main(arguments) == 0
+    expected = snapshot.with_facts([test], [GraphEdge("TESTS", test.uid, function.uid)])
+    assert json.loads(output.read_text()) == expected.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"commit_hash": "f" * 40}, "Facts have commit_hash"),
+        ({"schema_version": "0"}, "Facts have schema_version"),
+        ({"nodes": [{"uid": "demo|x"}]}, "missing the field 'label'"),
+        ({"nodes": ["x"]}, "invalid structure"),
+        ({"nodes": [{"uid": 1, "label": "Test"}]}, "invalid structure"),
+    ],
+)
+def test_rejects_unusable_json_facts(change: dict[str, object], message: str) -> None:
+    empty = GraphSnapshot("demo", "0" * 40, (), ())
+
+    with pytest.raises(ValueError, match=message):
+        empty.with_facts_from_dict({**empty.to_dict(), **change})
 
 
 def test_cli_writes_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
