@@ -576,8 +576,13 @@ def _lookup_name(
     index: _ModuleIndex,
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
+    *,
+    scope_entity_id: str | None = None,
 ) -> _ScopeLookup:
-    scope_chain = _scope_chain(call.source_entity_id, index.entities_by_id)
+    lookup_scope_id = (
+        scope_entity_id if scope_entity_id is not None else call.source_entity_id
+    )
+    scope_chain = _scope_chain(lookup_scope_id, index.entities_by_id)
     has_deferred_scope = any(
         index.entities_by_id[scope_id].type in {"function", "method"}
         for scope_id in scope_chain
@@ -718,18 +723,27 @@ def _method_receiver_target(
     return None, False
 
 
-def _resolve_module_attribute_call(
+def _resolve_module_attribute_target(
     call: Relationship,
     callable_name: str,
     index: _ModuleIndex,
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
+    *,
+    scope_entity_id: str | None = None,
 ) -> tuple[CodeEntity | None, bool]:
     parts = callable_name.split(".")
     if len(parts) < 2 or not all(part.isidentifier() for part in parts):
         return None, False
 
-    lookup = _lookup_name(parts[0], call, index, bindings_by_scope, wildcard_scopes)
+    lookup = _lookup_name(
+        parts[0],
+        call,
+        index,
+        bindings_by_scope,
+        wildcard_scopes,
+        scope_entity_id=scope_entity_id,
+    )
     if lookup.ambiguous:
         return None, True
     if not isinstance(lookup.value, _ImportBinding):
@@ -774,6 +788,59 @@ def _resolve_module_attribute_call(
     return (submodule.entity, False) if submodule is not None else (None, False)
 
 
+def _resolve_inheritance_target(
+    relationship: Relationship,
+    index: _ModuleIndex,
+    bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
+    wildcard_scopes: set[str],
+) -> tuple[str | None, ResolutionStatus]:
+    base_name = relationship.attributes.get("base_name")
+    derived = index.entities_by_id.get(relationship.source_entity_id)
+    parent_scope_id = (
+        derived.attributes.get("parent_entity_id") if derived is not None else None
+    )
+    if not isinstance(base_name, str) or not isinstance(parent_scope_id, str):
+        return None, "unresolved"
+
+    if "." in base_name:
+        target, ambiguous = _resolve_module_attribute_target(
+            relationship,
+            base_name,
+            index,
+            bindings_by_scope,
+            wildcard_scopes,
+            scope_entity_id=parent_scope_id,
+        )
+        if ambiguous:
+            return None, "ambiguous"
+        if target is not None and target.type == "class":
+            return target.id, "resolved"
+        return None, "unresolved"
+
+    lookup = _lookup_name(
+        base_name,
+        relationship,
+        index,
+        bindings_by_scope,
+        wildcard_scopes,
+        scope_entity_id=parent_scope_id,
+    )
+    if lookup.ambiguous:
+        return None, "ambiguous"
+    if isinstance(lookup.value, CodeEntity):
+        if lookup.value.type == "class":
+            return lookup.value.id, "resolved"
+        return None, "unresolved"
+    if isinstance(lookup.value, _ImportBinding):
+        if lookup.value.resolution_status == "ambiguous":
+            return None, "ambiguous"
+        target_id = lookup.value.target_entity_id
+        target = index.entities_by_id.get(target_id) if target_id is not None else None
+        if target is not None and target.type == "class":
+            return target.id, "resolved"
+    return None, "unresolved"
+
+
 def _resolve_call_target(
     call: Relationship,
     index: _ModuleIndex,
@@ -789,7 +856,7 @@ def _resolve_call_target(
         return None, "unresolved"
 
     if "." in callable_name:
-        target, ambiguous = _resolve_module_attribute_call(
+        target, ambiguous = _resolve_module_attribute_target(
             call,
             callable_name,
             index,
@@ -824,11 +891,9 @@ def _resolve_call_target(
     return None, "unresolved"
 
 
-def _prepare_call_resolutions(
-    extraction_results: tuple[ExtractionResult, ...],
-    index: _ModuleIndex,
+def _index_import_bindings(
     bindings: list[_ImportBinding],
-) -> dict[int, tuple[str | None, ResolutionStatus]]:
+) -> tuple[dict[tuple[str, str], list[_ImportBinding]], set[str]]:
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]] = defaultdict(list)
     wildcard_scopes: set[str] = set()
     for binding in bindings:
@@ -838,9 +903,21 @@ def _prepare_call_resolutions(
             bindings_by_scope[(binding.scope_entity_id, binding.local_name)].append(
                 binding
             )
+    return bindings_by_scope, wildcard_scopes
 
+
+def _prepare_scope_symbols(index: _ModuleIndex) -> None:
     for entity_id, entity in index.scope_entities.items():
         index.scope_symbols[entity_id] = _scope_symbol_table(entity)
+
+
+def _prepare_call_resolutions(
+    extraction_results: tuple[ExtractionResult, ...],
+    index: _ModuleIndex,
+    bindings: list[_ImportBinding],
+) -> dict[int, tuple[str | None, ResolutionStatus]]:
+    bindings_by_scope, wildcard_scopes = _index_import_bindings(bindings)
+    _prepare_scope_symbols(index)
 
     targets: dict[int, tuple[str | None, ResolutionStatus]] = {}
     for result in extraction_results:
@@ -855,19 +932,43 @@ def _prepare_call_resolutions(
     return targets
 
 
+def _prepare_inheritance_resolutions(
+    extraction_results: tuple[ExtractionResult, ...],
+    index: _ModuleIndex,
+    bindings: list[_ImportBinding],
+) -> dict[int, tuple[str | None, ResolutionStatus]]:
+    bindings_by_scope, wildcard_scopes = _index_import_bindings(bindings)
+    _prepare_scope_symbols(index)
+    targets: dict[int, tuple[str | None, ResolutionStatus]] = {}
+    for result in extraction_results:
+        for relationship in result.relationships:
+            if relationship.type == "INHERITS":
+                targets[id(relationship)] = _resolve_inheritance_target(
+                    relationship,
+                    index,
+                    bindings_by_scope,
+                    wildcard_scopes,
+                )
+    return targets
+
+
 def resolve_cross_file_relationships(
     extraction_results: Iterable[ExtractionResult],
 ) -> tuple[ExtractionResult, ...]:
-    """Resolve unambiguous Python imports and calls across extraction results.
+    """Resolve unambiguous Python imports, calls, and inheritance relationships.
 
-    The returned tuple has the same order and entities as the input. Import and
-    call targets are resolved only when a unique repository-local target can be
-    established. Other relationship types and their IDs are preserved.
+    The returned tuple has the same order and entities as the input. Import,
+    call, and inheritance targets are resolved only when a unique
+    repository-local entity of the appropriate type can be established. Other
+    relationship types and their IDs are preserved.
     """
     results = tuple(extraction_results)
     index = _ModuleIndex(results)
     import_targets, import_bindings = _prepare_import_resolutions(results, index)
     call_targets = _prepare_call_resolutions(results, index, import_bindings)
+    inheritance_targets = _prepare_inheritance_resolutions(
+        results, index, import_bindings
+    )
     valid_entity_ids = set(index.entities_by_id)
     updated_results: list[ExtractionResult] = []
 
@@ -883,6 +984,12 @@ def resolve_cross_file_relationships(
                 updated = _with_resolution(relationship, target_entity_id, status)
             elif relationship.type == "CALLS":
                 target_entity_id, status = call_targets.get(
+                    id(relationship),
+                    (None, "unresolved"),
+                )
+                updated = _with_resolution(relationship, target_entity_id, status)
+            elif relationship.type == "INHERITS":
+                target_entity_id, status = inheritance_targets.get(
                     id(relationship),
                     (None, "unresolved"),
                 )

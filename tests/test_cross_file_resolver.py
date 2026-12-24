@@ -763,6 +763,10 @@ def test_preserves_containment_inheritance_and_source_evidence(tmp_path: Path) -
     original_contains = _relationships(inputs, "main.py", "CONTAINS")
     original_inherits = _relationships(inputs, "main.py", "INHERITS")
 
+    assert len(original_inherits) == 1
+    assert original_inherits[0].resolution_status == "unresolved"
+    assert original_inherits[0].target_entity_id is None
+
     resolved = resolve_cross_file_relationships(inputs)
     final_contains = _relationships(resolved, "main.py", "CONTAINS")
     final_inherits = _relationships(resolved, "main.py", "INHERITS")
@@ -770,9 +774,14 @@ def test_preserves_containment_inheritance_and_source_evidence(tmp_path: Path) -
     assert [(item.id, item.target_entity_id) for item in final_contains] == [
         (item.id, item.target_entity_id) for item in original_contains
     ]
-    assert [(item.id, item.target_entity_id) for item in final_inherits] == [
-        (item.id, item.target_entity_id) for item in original_inherits
-    ]
+    assert len(final_inherits) == 1
+    assert final_inherits[0].resolution_status == "resolved"
+    assert final_inherits[0].target_entity_id == _entity(
+        resolved, "base.py", "class", "Base"
+    ).id
+    assert final_inherits[0].attributes["base_name"] == "Base"
+    assert final_inherits[0].source_range == b"Base"
+    assert final_inherits[0].file_path == "main.py"
     resolved_call = _relationship_for(
         resolved, "main.py", "CALLS", callable_name="Base"
     )
@@ -782,6 +791,230 @@ def test_preserves_containment_inheritance_and_source_evidence(tmp_path: Path) -
     assert resolved_call.source_range == b"Base()"
     assert resolved_call.file_path == "main.py"
     assert _result_for(resolved, "main.py").entities == original_main.entities
+
+
+def test_resolves_same_file_inheritance(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Base:\n"
+                "    pass\n"
+                "class Child(Base):\n"
+                "    pass\n"
+            ),
+        },
+    )
+
+    inheritance = _relationship_for(results, "main.py", "INHERITS")
+    assert inheritance.resolution_status == "resolved"
+    assert inheritance.target_entity_id == _entity(
+        results, "main.py", "class", "Base"
+    ).id
+
+
+def test_resolves_aliased_imported_class_as_base(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "base.py": "class Base:\n    pass\n",
+            "main.py": (
+                "from base import Base as Parent\n"
+                "class Child(Parent):\n"
+                "    pass\n"
+            ),
+        },
+    )
+
+    inheritance = _relationship_for(
+        results, "main.py", "INHERITS", base_name="Parent"
+    )
+    assert inheritance.resolution_status == "resolved"
+    assert inheritance.target_entity_id == _entity(
+        results, "base.py", "class", "Base"
+    ).id
+
+
+def test_resolves_single_dot_and_parent_relative_class_bases(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "pkg/__init__.py": "",
+            "pkg/base.py": "class Root:\n    pass\n",
+            "pkg/sub/__init__.py": "",
+            "pkg/sub/client.py": (
+                "from .sibling import Sibling as LocalParent\n"
+                "from ..base import Root as Parent\n"
+                "class Child(LocalParent, Parent):\n"
+                "    pass\n"
+            ),
+            "pkg/sub/sibling.py": "class Sibling:\n    pass\n",
+        },
+    )
+
+    inheritances = _relationships(results, "pkg/sub/client.py", "INHERITS")
+    assert [item.attributes["base_name"] for item in inheritances] == [
+        "LocalParent",
+        "Parent",
+    ]
+    assert all(item.resolution_status == "resolved" for item in inheritances)
+    assert [item.target_entity_id for item in inheritances] == [
+        _entity(results, "pkg/sub/sibling.py", "class", "Sibling").id,
+        _entity(results, "pkg/base.py", "class", "Root").id,
+    ]
+
+
+def test_resolves_package_level_class_import_as_base(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": "from models import Base\nclass Child(Base):\n    pass\n",
+            "models/__init__.py": "class Base:\n    pass\n",
+        },
+    )
+
+    inheritance = _relationship_for(results, "main.py", "INHERITS")
+    assert inheritance.resolution_status == "resolved"
+    assert inheritance.target_entity_id == _entity(
+        results, "models/__init__.py", "class", "Base"
+    ).id
+
+
+def test_resolves_multiple_inherited_classes_across_files(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "bases.py": (
+                "class First:\n    pass\n"
+                "class Second:\n    pass\n"
+            ),
+            "main.py": (
+                "from bases import First, Second\n"
+                "class Child(First, Second):\n"
+                "    pass\n"
+            ),
+        },
+    )
+
+    inheritances = _relationships(results, "main.py", "INHERITS")
+    assert [item.attributes["base_name"] for item in inheritances] == [
+        "First",
+        "Second",
+    ]
+    assert [item.target_entity_id for item in inheritances] == [
+        _entity(results, "bases.py", "class", "First").id,
+        _entity(results, "bases.py", "class", "Second").id,
+    ]
+    assert all(item.resolution_status == "resolved" for item in inheritances)
+
+
+def test_ambiguous_imported_class_base_has_no_target(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "from models import Base as Parent\n"
+                "class Child(Parent):\n"
+                "    pass\n"
+            ),
+            "models.py": "class Base:\n    pass\n",
+            "models/__init__.py": "class Base:\n    pass\n",
+        },
+    )
+
+    inheritance = _relationship_for(
+        results, "main.py", "INHERITS", base_name="Parent"
+    )
+    assert inheritance.resolution_status == "ambiguous"
+    assert inheritance.target_entity_id is None
+
+
+def test_unknown_and_external_bases_remain_unresolved(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": "class Child(object, ExternalBase):\n    pass\n",
+        },
+    )
+
+    inheritances = _relationships(results, "main.py", "INHERITS")
+    assert [item.attributes["base_name"] for item in inheritances] == [
+        "object",
+        "ExternalBase",
+    ]
+    assert all(item.resolution_status == "unresolved" for item in inheritances)
+    assert all(item.target_entity_id is None for item in inheritances)
+
+
+def test_resolves_only_imported_module_attribute_bases(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "import models as domain\n"
+                "instance = object()\n"
+                "class ImportedChild(domain.Base):\n"
+                "    pass\n"
+                "class AttributeChild(instance.Base):\n"
+                "    pass\n"
+            ),
+            "models.py": "class Base:\n    pass\n",
+        },
+    )
+
+    imported_base = _relationship_for(
+        results, "main.py", "INHERITS", base_name="domain.Base"
+    )
+    attribute_base = _relationship_for(
+        results, "main.py", "INHERITS", base_name="instance.Base"
+    )
+    assert imported_base.resolution_status == "resolved"
+    assert imported_base.target_entity_id == _entity(
+        results, "models.py", "class", "Base"
+    ).id
+    assert attribute_base.resolution_status == "unresolved"
+    assert attribute_base.target_entity_id is None
+
+
+def test_non_class_symbols_are_not_inheritance_targets(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "helpers.py": (
+                "class Base:\n"
+                "    pass\n"
+                "def Factory():\n"
+                "    pass\n"
+            ),
+            "main.py": (
+                "from helpers import Factory, Base\n"
+                "Local = object()\n"
+                "def Callable():\n"
+                "    pass\n"
+                "Base = object()\n"
+                "class FromFunction(Callable):\n"
+                "    pass\n"
+                "class FromImportedFunction(Factory):\n"
+                "    pass\n"
+                "class FromVariable(Local):\n"
+                "    pass\n"
+                "class FromShadowedImport(Base):\n"
+                "    pass\n"
+            ),
+        },
+    )
+
+    inheritances = _relationships(results, "main.py", "INHERITS")
+    assert [item.attributes["base_name"] for item in inheritances] == [
+        "Callable",
+        "Factory",
+        "Local",
+        "Base",
+    ]
+    assert all(item.resolution_status == "unresolved" for item in inheritances)
+    assert all(item.target_entity_id is None for item in inheritances)
 
 
 def test_resolution_is_idempotent_preserves_integrity_and_serialization(
