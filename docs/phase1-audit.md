@@ -20,6 +20,7 @@ commit and source contents are consistent even when the working tree is dirty.
 | Low | Person 2's Git history reader originally used line-split filenames, which cannot preserve paths containing newlines and may misassociate `MODIFIES` edges. | Commit a tracked filename containing a newline and verify its path survives history collection. | Fixed by reading changed paths as NUL-delimited Git output. `test_history_preserves_newline_in_tracked_path` covers this on platforms that permit newline-containing filenames; it is skipped on Windows. |
 | Low | Neo4j integration tests in `tests/test_graph_store.py` are skipped unless `NEO4J_TEST_URI` points to a live server. Installing the driver alone does not prove Cypher execution or transaction semantics. | Run the graph-store suite against the project's supported Neo4j version and verify validity intervals, collection-aware closure, and rollback. | Not verified: no Neo4j server was available. |
 | Low | `knowledge_graph.schema.NODE_LABELS` has no `Package` label. The current Person 2 dependency extractor emits module-to-module or module-to-external-module edges, so package-level graph nodes have no grounded producer. | If a package dependency collector is added, fixture a package-level import and assert the emitted node/edge contract before adding the label. | Deferred intentionally; no package facts are currently produced. |
+| Medium | Namespace package directories and inherited methods were not resolved by the original cross-file index. | Namespace roots across source directories, nested relative imports, competing candidates, overrides, multiple inheritance, and unknown bases. | Fixed with conservative namespace indexing and inherited-method resolution; see resolver tests. |
 
 ## Identity and resolution checks
 
@@ -40,18 +41,75 @@ commit and source contents are consistent even when the working tree is dirty.
 - Existing tests cover same-file and cross-file inheritance, aliases, relative
   imports, package imports, ambiguity, and non-class targets. New regression
   tests verify that competing wildcard re-exports and a module/package path
-  collision remain unresolved rather than being guessed. Namespace packages
-  without `__init__.py` are not resolved.
+  collision remain unresolved rather than being guessed.
+- Namespace directories without `__init__.py` are treated as namespace
+  packages. Shared namespace portions under multiple top-level source
+  directories are indexed under the shared package name only when their
+  candidates are unambiguous. Regular package portions take precedence over
+  namespace portions with the same name. Nested namespace and relative imports
+  are resolved without executing repository code. A bare namespace import
+  without a concrete module entity remains unresolved.
+- Receiver-based method calls resolve a direct override first, otherwise a
+  unique inherited method through known bases. Competing methods from multiple
+  bases remain ambiguous; unknown or unresolved bases prevent an inherited
+  target from being guessed.
+
+## Export security
+
+- `code.json` exports file paths, parser status, entity names/IDs and
+  attributes, source locations, and base64-encoded Tree-sitter ranges for
+  entities, relationships, decorators, and parse errors. A class/function
+  range can include comments, docstrings, and literals. Base64 is reversible,
+  not encryption.
+- `evidence.json` exports test/dependency/history facts and commit subjects;
+  it does not embed raw JUnit or coverage report files. `graph.json` exports
+  normalized facts, names, paths, and source hashes, but no raw source ranges.
+- By default, `evomind-secret-v1` scans content strings in all three artifacts
+  and decoded source ranges, while preserving structural IDs, hashes, repository
+  identity, and paths. Recognized values are replaced with
+  `[REDACTED]`; `source_redaction` metadata reports enablement, ruleset,
+  replacement count, and configured custom-value count. Redaction is
+  configurable in Python with `SecretRedactionConfig` and can be explicitly
+  disabled with `--no-secret-redaction`.
+- The built-in rules cover private-key blocks, selected common provider token
+  formats, JWT-like strings, and long values assigned to credential-named
+  fields. This is a conservative detector, not complete DLP: novel, split, or
+  encoded secrets may be missed, and credential-like examples can be false
+  positives. Source hashes remain based on original text and can support
+  known-content comparisons. Local repository paths and identifiers also
+  remain in artifacts and are not scanned for secrets. No source is sent to an
+  external scanner.
 
 ## Verification state
 
 The artifact contract is implemented with `docs/contract/schemas/` and shares
-schema version `1.2` and a generation timestamp across all three artifacts. Use
+schema version `1.3` and a generation timestamp across all three artifacts. Use
 `python -m extraction.phase1_export <repository> --out-dir output` to generate
-and validate the artifacts. The test-run option additionally executes tests
-from a detached checkout of the recorded commit. Supplied JUnit and coverage
-reports require sidecar commit identities and matching report hashes.
+and validate the artifacts. Secret redaction is enabled unless explicitly
+disabled. The test-run option additionally executes tests from a detached
+checkout of the recorded commit. Supplied JUnit and coverage reports require
+sidecar commit identities and matching report hashes.
 
-The complete suite and `git diff --check` are run after implementation. A live
-Neo4j service was not available, so graph-store integration remains an explicit
-environment limitation.
+## Verification results
+
+Subsystem results are overlapping selections and should not be added together.
+
+| Area | Exact command | Result |
+|---|---|---|
+| Person 1 | `python -m pytest -q -ra tests/test_repository_loader.py tests/test_language_detector.py tests/test_parser.py tests/test_ast_extractor.py tests/test_cross_file_resolver.py tests/test_pipeline.py` | 197 passed, 1 skipped |
+| Person 2 | `python -m pytest -q -ra tests/test_person2_facts.py` | 18 passed, 1 skipped |
+| Person 3 local | `python -m pytest -q -ra tests/test_graph_normalization.py tests/test_graph_collection_versioning.py` | 40 passed |
+| Export/schema integration | `python -m pytest -q -ra tests/test_phase1_export.py` | 14 passed |
+| Full non-Neo4j suite | `python -m pytest -q -ra --ignore=tests\test_graph_store.py` | 269 passed, 2 skipped |
+
+The full-suite command excludes `tests/test_graph_store.py`, whose tests require
+`NEO4J_TEST_URI`; all 8 live integration tests were collected but not executed,
+and no Neo4j database was used. The two skipped tests are the
+newline-containing filename case (Windows restriction) and the committed
+symbolic-link case (Windows `WinError 1314`, symlink privilege unavailable).
+`git diff --check` and `python -m compileall -q` for the changed Python modules
+passed. The export tests generate artifacts in temporary fixture repositories
+and validate all three against their Draft 2020-12 schemas.
+
+Live Neo4j query, transaction, collection-versioning, and rollback behavior
+remains explicitly unverified and deferred.

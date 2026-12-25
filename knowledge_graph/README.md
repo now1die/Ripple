@@ -148,7 +148,7 @@ Only mark a collection complete when its collector finished successfully.
 
 ```json
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "repository": "my-project",
   "commit_hash": "<full hash>",
   "snapshot_id": "commit:<full hash>",

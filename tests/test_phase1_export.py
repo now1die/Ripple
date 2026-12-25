@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from pathlib import Path
@@ -11,6 +12,7 @@ from extraction.phase1_export import (
     export_phase1,
     validate_documents,
 )
+from extraction.secret_redaction import SecretRedactionConfig, redact_artifacts
 from ingestion.pipeline import analyze_repository
 
 
@@ -152,9 +154,9 @@ def test_build_documents_preserves_code_and_collection_contract(
         reference["properties"]["verified"] is False
         for reference in evidence["history"]["references"]
     )
-    assert documents["graph"]["schema_version"] == "1.2"
-    assert documents["code"]["schema_version"] == "1.2"
-    assert documents["evidence"]["schema_version"] == "1.2"
+    assert documents["graph"]["schema_version"] == "1.3"
+    assert documents["code"]["schema_version"] == "1.3"
+    assert documents["evidence"]["schema_version"] == "1.3"
     assert documents["code"]["snapshot_id"] == f"commit:{commit_hash}"
     assert documents["evidence"]["snapshot_id"] == f"commit:{commit_hash}"
     assert documents["graph"]["snapshot_id"] == f"commit:{commit_hash}"
@@ -301,9 +303,9 @@ def test_worktree_export_uses_one_isolated_tree_without_changing_source(
     assert snapshot_id.startswith("tree:")
     assert kind == "isolated_worktree"
     assert commit_hash == base_commit == base_hash
-    assert documents["code"]["schema_version"] == "1.2"
-    assert documents["evidence"]["schema_version"] == "1.2"
-    assert documents["graph"]["schema_version"] == "1.2"
+    assert documents["code"]["schema_version"] == "1.3"
+    assert documents["evidence"]["schema_version"] == "1.3"
+    assert documents["graph"]["schema_version"] == "1.3"
     assert len({document["generated_at"] for document in documents.values()}) == 1
 
     code = documents["code"]
@@ -395,6 +397,19 @@ def test_artifact_validation_rejects_mismatched_shared_metadata(
         validate_documents(documents)
 
 
+def test_artifact_validation_rejects_mismatched_redaction_settings(
+    tmp_path: Path,
+) -> None:
+    repository_path = tmp_path / "fixture"
+    repository_path.mkdir()
+    _create_repository(repository_path)
+    documents = build_documents(analyze_repository(repository_path))
+    documents["evidence"]["source_redaction"]["enabled"] = False
+
+    with pytest.raises(ValueError, match="must share source redaction settings"):
+        validate_documents(documents)
+
+
 def test_artifacts_share_identity_timestamp_and_do_not_leak_graph_source(
     tmp_path: Path,
 ) -> None:
@@ -429,6 +444,208 @@ def test_artifacts_share_identity_timestamp_and_do_not_leak_graph_source(
     assert len({documents[name]["repository"] for name in documents}) == 1
     assert len({documents[name]["commit_hash"] for name in documents}) == 1
     assert "UNIQUE_SOURCE_SENTINEL" not in json.dumps(documents["graph"])
+
+
+def test_artifacts_redact_synthetic_secrets_and_preserve_source_identifiers(
+    tmp_path: Path,
+) -> None:
+    repository_path = tmp_path / "fixture"
+    repository_path.mkdir()
+    _create_repository(repository_path)
+    token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    password = "correct horse battery staple"
+    aws_secret = "synthetic-aws-secret-material"
+    private_key_material = "SYNTHETIC_PRIVATE_KEY_MATERIAL"
+    source = repository_path / "credentials.py"
+    source.write_text(
+        "def ordinary_identifier():\n"
+        f"    api_token = {token!r}\n"
+        f"    password = {password!r}\n"
+        f"    AWS_SECRET_ACCESS_KEY = {aws_secret!r}\n"
+        '    private_key = """-----BEGIN PRIVATE KEY-----\n'
+        f"{private_key_material}\n"
+        "-----END PRIVATE KEY-----"
+        '"""\n'
+        "    return api_token, password, AWS_SECRET_ACCESS_KEY, private_key\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ("git", "-C", str(repository_path), "add", "credentials.py"),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        (
+            "git",
+            "-C",
+            str(repository_path),
+            "-c",
+            "user.name=Phase 1 Tests",
+            "-c",
+            "user.email=phase1@example.invalid",
+            "commit",
+            "-m",
+            f"Add credential fixture {token}",
+        ),
+        check=True,
+        capture_output=True,
+    )
+    (repository_path / "README.md").write_text(
+        "# Follow-up\n", encoding="utf-8"
+    )
+    subprocess.run(
+        ("git", "-C", str(repository_path), "add", "README.md"),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        (
+            "git",
+            "-C",
+            str(repository_path),
+            "-c",
+            "user.name=Phase 1 Tests",
+            "-c",
+            "user.email=phase1@example.invalid",
+            "commit",
+            "-m",
+            "Add follow-up commit",
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    documents = build_documents(analyze_repository(repository_path))
+    validate_documents(documents)
+
+    def exported_text(value: object):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (
+                    key == "source_range"
+                    and isinstance(item, str)
+                    and value.get("source_range_encoding") == "base64"
+                ):
+                    yield base64.b64decode(item).decode("utf-8")
+                else:
+                    yield from exported_text(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from exported_text(item)
+        elif isinstance(value, str):
+            yield value
+
+    artifact_text = "\n".join(
+        text
+        for document in documents.values()
+        for text in exported_text(document)
+    )
+    assert token not in artifact_text
+    assert password not in artifact_text
+    assert aws_secret not in artifact_text
+    assert private_key_material not in artifact_text
+    assert "[REDACTED]" in artifact_text
+    assert "ordinary_identifier" in artifact_text
+    assert all(
+        document["source_redaction"]["enabled"] is True
+        and document["source_redaction"]["ruleset"] == "evomind-secret-v1"
+        and document["source_redaction"]["redacted_occurrences"] > 0
+        for document in documents.values()
+    )
+    assert all(document["schema_version"] == "1.3" for document in documents.values())
+
+
+def test_secret_redaction_can_be_disabled_or_extended_explicitly() -> None:
+    token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    document = {
+        "code": {
+            "source_range": base64.b64encode(token.encode("utf-8")).decode("ascii"),
+            "source_range_encoding": "base64",
+        },
+        "evidence": {
+            "message": "SYNTHETIC_CUSTOM_SECRET",
+            "values": ("SYNTHETIC_CUSTOM_SECRET",),
+        },
+        "graph": {"message": token},
+    }
+
+    custom_redacted = redact_artifacts(
+        document,
+        SecretRedactionConfig(custom_values=("SYNTHETIC_CUSTOM_SECRET",)),
+    )
+    source_text = base64.b64decode(
+        custom_redacted["code"]["source_range"]
+    ).decode("utf-8")
+    assert source_text == "[REDACTED]"
+    assert custom_redacted["evidence"]["message"] == "[REDACTED]"
+    assert custom_redacted["evidence"]["values"] == ["[REDACTED]"]
+    assert custom_redacted["code"]["source_redaction"]["custom_values_configured"] == 1
+
+    unredacted = redact_artifacts(
+        document,
+        SecretRedactionConfig(enabled=False),
+    )
+    assert base64.b64decode(unredacted["code"]["source_range"]).decode("utf-8") == token
+    assert unredacted["graph"]["message"] == token
+    assert unredacted["code"]["source_redaction"]["enabled"] is False
+
+
+def test_export_can_explicitly_disable_secret_redaction(
+    tmp_path: Path,
+) -> None:
+    repository_path = tmp_path / "fixture"
+    repository_path.mkdir()
+    _create_repository(repository_path)
+    token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+    source = repository_path / "credentials.py"
+    source.write_text(
+        f"def credentials():\n    return {token!r}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ("git", "-C", str(repository_path), "add", "credentials.py"),
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        (
+            "git",
+            "-C",
+            str(repository_path),
+            "-c",
+            "user.name=Phase 1 Tests",
+            "-c",
+            "user.email=phase1@example.invalid",
+            "commit",
+            "-m",
+            "Add credential fixture",
+        ),
+        check=True,
+        capture_output=True,
+    )
+
+    documents = build_documents(
+        analyze_repository(repository_path),
+        redaction_config=SecretRedactionConfig(enabled=False),
+    )
+    validate_documents(documents)
+
+    file_document = next(
+        file
+        for file in documents["code"]["files"]
+        if file["path"] == "credentials.py"
+    )
+    entities = file_document["parser"]["result"]["entities"]
+    source_range = next(
+        entity["source_range"]
+        for entity in entities
+        if entity["name"] == "credentials"
+    )
+    assert token in base64.b64decode(source_range).decode("utf-8")
+    assert all(
+        document["source_redaction"]["enabled"] is False
+        for document in documents.values()
+    )
 
 
 def test_optional_neo4j_storage_rejects_isolated_worktree_snapshots(

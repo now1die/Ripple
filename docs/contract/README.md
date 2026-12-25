@@ -4,7 +4,7 @@ The three artifacts share one repository identity and one snapshot identity:
 the `repository` name and `commit_hash` are identical in all files. `code.json`
 `evidence.json`, and `graph.json` also include `repository_path` as the local
 path used for collection. That path is informational and is not an identifier.
-All three artifacts share schema version `1.2` and the same UTC `generated_at`
+All three artifacts share schema version `1.3` and the same UTC `generated_at`
 timestamp.
 
 ## Artifacts
@@ -20,6 +20,11 @@ Generate and validate the artifacts with:
 ```sh
 python -m extraction.phase1_export path/to/repository --out-dir output
 ```
+
+The exporter redacts recognized secret values by default. To preserve detected
+values in the output, pass `--no-secret-redaction`; this is unsafe for
+repositories containing credentials. Python callers can provide
+`SecretRedactionConfig(custom_values=(...))` to redact additional exact values.
 
 Neo4j storage is optional and applies only to committed snapshots. Install
 `knowledge_graph/requirements.txt`, set `NEO4J_URI` (and optionally
@@ -68,12 +73,50 @@ worktree snapshots because they need snapshot-specific run metadata.
   have `target_entity_id: null`.
 - Entity and relationship positions are zero-based Tree-sitter coordinates;
   end positions are exclusive and columns count UTF-8 bytes.
-- `source_range` values in `code.json` are base64-encoded bytes. In `graph.json`,
-  source text is omitted; graph entities keep a hash, and edges/claims keep
-  relationship IDs plus serialized source-location records and source hashes.
+- `code.json` contains file paths, language and parser status, entity names and
+  IDs, structural attributes, source positions, and Tree-sitter source ranges
+  for entities, relationships, decorators, and parse errors. These ranges are
+  snippets, not complete files, but class/function ranges can include comments,
+  docstrings, and string literals. `source_range` values are base64-encoded
+  bytes, not encrypted data.
+- `evidence.json` contains test names/results, dependency and history facts,
+  commit subjects, and provenance; it does not embed raw JUnit or coverage
+  report files. `graph.json` contains normalized names, paths, relationships,
+  and source hashes, but no raw source ranges.
+- Content strings in all three artifacts and decoded source ranges are checked
+  by the `evomind-secret-v1` rules. Structural IDs, hashes, repository identity,
+  and path fields are left unchanged to preserve identity and provenance.
+  Recognized values are replaced with `[REDACTED]`; source ranges remain
+  base64-encoded after redaction. Each artifact's `source_redaction` metadata
+  records whether redaction was enabled, the ruleset, the number of
+  replacements, and the number of configured custom values. Locations still
+  refer to the original snapshot, not the changed length of redacted snippets.
+- The built-in rules target private-key blocks, common provider token formats,
+  JWT-like values, and long values assigned to credential-named fields.
+  Detection is conservative, not a complete secret scanner: novel/encoded or
+  split secrets may be missed, and credential-shaped examples may be
+  false-positive redactions. Exact custom values can be supplied through
+  `SecretRedactionConfig`; review artifacts before sharing them. The graph's
+  source hashes are computed from original source and can still support
+  known-content comparisons.
+- `repository_path`, repository-relative paths, and identifiers are intentionally
+  retained for provenance and may themselves disclose local naming information.
+  These structural fields are not scanned for secrets; review or exclude
+  sensitive filenames and repository paths. The exporter performs no
+  repository-source upload or external secret scanning.
 - Decorator names and parsed pytest fixture/parameterization attributes are
   retained from the extractor. Detection is separate from parser support:
   only Python source files have `parser.supported: true` and a parser result.
+- Cross-file resolution treats directories without `__init__.py` as namespace
+  package directories unless a same-named `.py` module conflicts. Namespace
+  portions sharing a package name under multiple top-level source directories
+  are indexed under that name; a regular package takes precedence over
+  namespace portions with the same name. The resolver does not guess layouts
+  that need custom or deeper import-root configuration. A bare namespace
+  package import without a concrete module entity remains unresolved.
+  Inherited `self.method` calls resolve through known bases when one target
+  exists; a direct override wins, competing base methods stay ambiguous, and
+  unknown bases prevent a guessed target. Repository code is never executed.
 
 ## Collection status semantics
 
@@ -112,7 +155,7 @@ maps are not used as Neo4j properties. The complete occurrence payloads remain
 in the code artifact, while graph relationship properties carry arrays of
 relationship IDs and serialized locations for provenance.
 
-The shared artifact and graph schema version is `1.2`. Older graph facts JSON
+The shared artifact and graph schema version is `1.3`. Older graph facts JSON
 without collection statuses inherit the destination snapshot's statuses; they do not
 silently mark a collection complete. New producers should always include
 statuses.

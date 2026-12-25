@@ -16,6 +16,7 @@ from jsonschema.exceptions import SchemaError
 from extraction.evidence_collector import utc_now
 from extraction.facts_export import build_facts_from_analysis
 from extraction.pytest_links import run_tests_with_coverage
+from extraction.secret_redaction import SecretRedactionConfig, redact_artifacts
 from ingestion.pipeline import (
     RepositoryAnalysisError,
     RepositoryAnalysisResult,
@@ -29,7 +30,7 @@ from ingestion.worktree_snapshot import (
 )
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
-CONTRACT_VERSION = "1.2"
+CONTRACT_VERSION = "1.3"
 _SCHEMA_DIRECTORY = Path(__file__).parents[1] / "docs" / "contract" / "schemas"
 
 
@@ -64,6 +65,7 @@ def build_documents(
     junit_path: Path | None = None,
     coverage_path: Path | None = None,
     history_limit: int = 200,
+    redaction_config: SecretRedactionConfig | None = None,
 ) -> dict[str, dict[str, object]]:
     """Build the three compatible artifacts from one committed analysis."""
     repository_name = repository or analysis.repository_path.name
@@ -240,7 +242,7 @@ def build_documents(
             )["items"],
         },
     }
-    return {
+    documents = {
         "code": code,
         "evidence": evidence,
         "graph": {
@@ -249,6 +251,7 @@ def build_documents(
             "generated_at": generated_at,
         },
     }
+    return redact_artifacts(documents, redaction_config)
 
 
 def _graph_snapshot(document: dict[str, object]) -> GraphSnapshot:
@@ -309,6 +312,23 @@ def validate_documents(documents: dict[str, dict[str, object]]) -> None:
         raise ValueError(
             "code.json, evidence.json, and graph.json must share schema version, "
             "repository, commit, generation timestamp, and collection statuses."
+        )
+    redaction_configurations = set()
+    for name in ("code", "evidence", "graph"):
+        redaction = documents[name].get("source_redaction")
+        if not isinstance(redaction, dict):
+            raise ValueError(f"{name}.json must include source redaction metadata.")
+        redaction_configurations.add(
+            (
+                redaction.get("enabled"),
+                redaction.get("ruleset"),
+                redaction.get("custom_values_configured"),
+            )
+        )
+    if len(redaction_configurations) != 1:
+        raise ValueError(
+            "code.json, evidence.json, and graph.json must share source "
+            "redaction settings."
         )
     _validate_graph_integrity(documents["graph"])
     for name in ("code", "evidence", "graph"):
@@ -407,6 +427,7 @@ def export_phase1(
     junit_path: Path | None = None,
     coverage_path: Path | None = None,
     history_limit: int = 200,
+    redaction_config: SecretRedactionConfig | None = None,
     worktree_snapshot: bool = False,
     exclude_paths: tuple[str, ...] = (),
     neo4j_uri: str | None = None,
@@ -452,6 +473,7 @@ def export_phase1(
                 junit_path,
                 coverage_path,
                 history_limit,
+                redaction_config,
             )
             return _write_documents(
                 documents,
@@ -478,6 +500,7 @@ def export_phase1(
                 junit,
                 coverage,
                 history_limit,
+                redaction_config,
             )
             return _write_documents(
                 documents,
@@ -495,6 +518,7 @@ def export_phase1(
         junit_path,
         coverage_path,
         history_limit,
+        redaction_config,
     )
     return _write_documents(
         documents,
@@ -516,6 +540,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--name", help="repository name used in graph identifiers")
     parser.add_argument("--out-dir", type=Path, default=Path("output"))
     parser.add_argument("--history-limit", type=int, default=200)
+    parser.add_argument(
+        "--no-secret-redaction",
+        action="store_true",
+        help="export detected secret values without redaction (unsafe)",
+    )
     parser.add_argument("--run-tests", action="store_true")
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--coverage", type=Path)
@@ -547,6 +576,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             junit_path=arguments.junit,
             coverage_path=arguments.coverage,
             history_limit=arguments.history_limit,
+            redaction_config=SecretRedactionConfig(
+                enabled=not arguments.no_secret_redaction
+            ),
             worktree_snapshot=arguments.worktree_snapshot,
             exclude_paths=tuple(arguments.exclude_path),
             neo4j_uri=arguments.neo4j_uri,
