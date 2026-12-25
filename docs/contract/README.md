@@ -130,7 +130,9 @@ collection failed. A partial collection has an array of the facts actually
 observed. The graph store upserts facts for `complete` and `partial`
 collections, but only closes missing facts when all collections that
 contributed to a fact are marked `complete`. Facts owned by `failed` or
-`not_collected` collections are not upserted or closed.
+`not_collected` collections are not upserted or closed. The exception is an edge
+whose source or target closes: it closes too, unless it is an event edge
+(`MODIFIES`, `FIXES`, `REFERENCES`, or `OBSERVED_IN`).
 
 `tests` means static test discovery and links. `test_results` means an actual
 JUnit run, with its run ID, outcome counts, process status, exit code, and

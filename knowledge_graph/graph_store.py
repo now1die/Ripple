@@ -269,7 +269,12 @@ class GraphStore:
     def _close_missing(
         transaction: ManagedTransaction, parameters: dict[str, object]
     ) -> None:
-        for match, is_event, legacy_collection in (
+        # An edge cannot outlive its endpoints, even if its own collection was not
+        # checked. Nodes are closed first, so their new state is visible here.
+        endpoint_closed = (
+            "any(n IN [a, b] WHERE size(n.valid_from) = size(n.valid_to))"
+        )
+        for match, is_event, legacy_collection, must_close in (
             (
                 f"MATCH (f:{BASE_LABEL} {{repository: $repository}})",
                 "any(label IN labels(f) WHERE label IN $event_types)",
@@ -279,10 +284,11 @@ class GraphStore:
                 "OR 'PullRequest' IN labels(f) THEN 'history' "
                 "WHEN 'Evidence' IN labels(f) THEN 'evidence' "
                 "ELSE 'code' END",
+                "false",
             ),
             # Every edge points at a versioned node of the same repository.
             (
-                f"MATCH (a)-[f]->(:{BASE_LABEL} {{repository: $repository}})",
+                f"MATCH (a)-[f]->(b:{BASE_LABEL} {{repository: $repository}})",
                 "type(f) IN $event_types",
                 "CASE WHEN type(f) = 'DEPENDS_ON' THEN 'dependencies' "
                 "WHEN type(f) = 'TESTS' THEN 'tests' "
@@ -292,14 +298,15 @@ class GraphStore:
                 "WHEN type(f) = 'SUPPORTED_BY' THEN 'evidence' "
                 "WHEN type(f) = 'ABOUT' AND 'Commit' IN labels(a) "
                 "THEN 'history' ELSE 'code' END",
+                endpoint_closed,
             ),
         ):
             transaction.run(
                 f"{match} WHERE f.last_write <> $write_id "
-                "AND all(collection IN CASE "
+                f"AND ({must_close} OR all(collection IN CASE "
                 "WHEN size(coalesce(f.collections, [])) > 0 THEN f.collections "
                 f"ELSE [coalesce(f.collection, {legacy_collection})] END "
-                "WHERE collection IN $complete_collections) "
+                "WHERE collection IN $complete_collections)) "
                 f"AND NOT {is_event} "
                 "AND size(f.valid_from) > size(f.valid_to) "
                 "SET f.valid_to = f.valid_to + $sequence",
