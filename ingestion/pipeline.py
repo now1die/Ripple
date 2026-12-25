@@ -8,7 +8,12 @@ from typing import Iterable, Literal
 
 from extraction.ast_extractor import ExtractionResult, extract_code_entities
 from extraction.cross_file_resolver import resolve_cross_file_relationships
-from ingestion.language_detector import LanguageDetection, detect_language
+from ingestion.language_detector import (
+    FileOrigin,
+    LanguageDetection,
+    detect_language,
+    detect_origin,
+)
 from ingestion.parser import parse_source
 from ingestion.repository_loader import (
     RepositorySnapshot,
@@ -40,6 +45,7 @@ class FileAnalysis:
     file_path: str
     detection: LanguageDetection
     extraction_result: ExtractionResult | None = None
+    origin: FileOrigin = FileOrigin()
 
 
 @dataclass(frozen=True)
@@ -72,14 +78,24 @@ class RepositoryAnalysisResult:
             if file.extraction_result is not None
         )
 
+    @property
+    def incomplete_files(self) -> tuple[str, ...]:
+        """Return parsed files whose syntax errors may have hidden some code."""
+        return tuple(
+            file.file_path
+            for file in self.python_files
+            if file.extraction_result.parse_status.has_error
+        )
+
 
 def _analyze_file(
     file_path: str,
     content: bytes,
     detection: LanguageDetection,
 ) -> FileAnalysis:
+    origin = detect_origin(file_path, content)
     if detection.category != "source" or detection.language != "python":
-        return FileAnalysis(file_path=file_path, detection=detection)
+        return FileAnalysis(file_path=file_path, detection=detection, origin=origin)
 
     try:
         parse_result = parse_source(content, language="python")
@@ -103,6 +119,7 @@ def _analyze_file(
         file_path=file_path,
         detection=detection,
         extraction_result=extraction_result,
+        origin=origin,
     )
 
 

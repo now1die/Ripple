@@ -74,7 +74,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         for facts_path in arguments.facts:
             try:
                 facts = json.loads(facts_path.read_text(encoding="utf-8"))
+                if not isinstance(facts, dict):
+                    raise ValueError("Facts must be a JSON object.")
                 snapshot = snapshot.with_facts_from_dict(facts)
+                print(
+                    f"Accepted {len(facts.get('nodes', []))} nodes and "
+                    f"{len(facts.get('edges', []))} edges from {facts_path}"
+                )
             except ValueError as error:
                 raise IngestError(f"Could not use {facts_path}: {error}") from error
         print(f"Repository: {snapshot.repository}")
