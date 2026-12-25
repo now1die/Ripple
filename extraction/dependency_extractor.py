@@ -67,6 +67,7 @@ def build_dependency_edges(analysis, snapshot: GraphSnapshot) -> list[GraphEdge]
                 {
                     "lines": sorted(found),
                     "extractors": [EXTRACTOR],
+                    "collection": "dependencies",
                 },
             )
         )

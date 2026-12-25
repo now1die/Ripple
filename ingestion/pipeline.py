@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Literal
 
 from extraction.ast_extractor import ExtractionResult, extract_code_entities
 from extraction.cross_file_resolver import resolve_cross_file_relationships
 from ingestion.language_detector import LanguageDetection, detect_language
 from ingestion.parser import parse_source
-from ingestion.repository_loader import RepositorySnapshot, load_repository
+from ingestion.repository_loader import (
+    RepositorySnapshot,
+    load_repository,
+    load_tree_snapshot,
+)
 
 
 class RepositoryAnalysisError(Exception):
@@ -40,11 +44,15 @@ class FileAnalysis:
 
 @dataclass(frozen=True)
 class RepositoryAnalysisResult:
-    """Analysis results for the tracked files at one repository commit."""
+    """Analysis results tied to one immutable Git snapshot."""
 
     repository_path: Path
     commit_hash: str
     files: tuple[FileAnalysis, ...]
+    snapshot_id: str | None = None
+    snapshot_kind: Literal["committed", "isolated_worktree"] = "committed"
+    base_commit_hash: str | None = None
+    snapshot_provenance: dict[str, object] | None = None
 
     @property
     def extraction_results(self) -> tuple[ExtractionResult, ...]:
@@ -137,6 +145,44 @@ def analyze_repository(
     raised unchanged as ``RepositoryLoadError`` subclasses.
     """
     snapshot: RepositorySnapshot = load_repository(repository_path)
+    return _analyze_snapshot(
+        Path(repository_path),
+        snapshot,
+        snapshot_kind="committed",
+        base_commit_hash=snapshot.commit_hash,
+    )
+
+
+def analyze_tree_snapshot(
+    repository_path: str | Path,
+    git_object_repository_path: str | Path,
+    tree_hash: str,
+    base_commit_hash: str,
+    snapshot_provenance: dict[str, object] | None = None,
+) -> RepositoryAnalysisResult:
+    """Analyze an isolated Git tree without treating it as the base commit."""
+    snapshot = load_tree_snapshot(
+        git_object_repository_path,
+        tree_hash,
+        base_commit_hash,
+    )
+    return _analyze_snapshot(
+        Path(repository_path),
+        snapshot,
+        snapshot_kind="isolated_worktree",
+        base_commit_hash=base_commit_hash,
+        snapshot_provenance=snapshot_provenance,
+    )
+
+
+def _analyze_snapshot(
+    repository_path: Path,
+    snapshot: RepositorySnapshot,
+    *,
+    snapshot_kind: Literal["committed", "isolated_worktree"],
+    base_commit_hash: str,
+    snapshot_provenance: dict[str, object] | None = None,
+) -> RepositoryAnalysisResult:
     analyzed_files = tuple(
         _analyze_file(
             file_path,
@@ -153,7 +199,11 @@ def analyze_repository(
     resolved_files = _resolve_extractions(analyzed_files, extraction_results)
 
     return RepositoryAnalysisResult(
-        repository_path=Path(repository_path),
+        repository_path=repository_path,
         commit_hash=snapshot.commit_hash,
         files=resolved_files,
+        snapshot_id=snapshot.snapshot_id,
+        snapshot_kind=snapshot_kind,
+        base_commit_hash=base_commit_hash,
+        snapshot_provenance=snapshot_provenance,
     )

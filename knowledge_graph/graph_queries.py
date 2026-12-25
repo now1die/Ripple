@@ -113,6 +113,8 @@ class GraphQueries:
         return {
             "file_path": edge.get("file_path"),
             "lines": edge.get("lines"),
+            "relationship_ids": edge.get("relationship_ids"),
+            "source_locations": edge.get("source_locations"),
             "extractors": edge.get("extractors"),
             "last_seen_commit": commits[edge["last_seen"]],
             "valid": [

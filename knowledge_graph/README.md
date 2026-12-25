@@ -20,6 +20,28 @@ the command again after new commits to update it. Each new commit must descend
 from the last one stored. `--name` identifies the project, so keep it
 the same between runs.
 
+For the shared Phase 1 artifacts, use:
+
+```sh
+python -m extraction.phase1_export path/to/repo --out-dir output
+```
+
+This writes `code.json`, `evidence.json`, and `graph.json`, validating each
+against the Draft 2020-12 schemas in `docs/contract/`. Add `--run-tests` to run
+pytest from a temporary detached checkout of the analyzed commit; the recorded
+run includes its commit hash and process exit code. Without `--run-tests`, test
+discovery and static links are collected, but test results and coverage are
+marked `not_collected`.
+
+To export the current working tree, including staged and non-ignored untracked
+files, without altering the source repository, add `--worktree-snapshot`.
+This uses an isolated Git tree object and records its `tree:<sha>` snapshot ID
+separately from the base commit SHA. `code.json` and `evidence.json` list the
+included, excluded and deleted paths, plus per-file blob hashes and modes.
+These isolated snapshots are not accepted by the versioned Neo4j store as
+committed repository history. Test-result and coverage reports are not
+accepted in worktree mode without matching snapshot-specific run metadata.
+
 | Module | Purpose |
 |---|---|
 | `schema.py` | Node labels, relationship types, constraints |
@@ -39,9 +61,9 @@ the same between runs.
 | `File`, `Module`, `Class`, `Function`, `Method` | Code in the repository |
 | `ExternalModule` | An imported module that is not in the repository |
 | `CandidateClaim` | An import, call or base class that could not be resolved |
-| `Test` | A test. Not produced yet |
+| `Test` | A discovered pytest test |
 | `Commit` | A commit. Only the analyzed ones are produced so far |
-| `CIRun`, `Issue`, `PullRequest`, `Evidence` | Events and evidence. Not produced yet |
+| `CIRun`, `IssueReference`, `Evidence` | Test runs, unverified commit-message references, and evidence |
 
 | Edge | From → to |
 |---|---|
@@ -51,23 +73,31 @@ the same between runs.
 | `CALLS`, `INHERITS` | Entity → entity |
 | `ABOUT` | CandidateClaim → the entity containing the code |
 | `HAS_COMMIT` | Repository → analyzed Commit |
-| `TESTS`, `DEPENDS_ON` | Test → entity, entity → entity. Not produced yet |
-| `SUPPORTED_BY` | Any node → Evidence. Not produced yet |
-| `MODIFIES`, `FIXES` | Commit → File, Commit/PullRequest → Issue. Not produced yet |
-| `OBSERVED_IN` | Test → CIRun. Not produced yet |
+| `TESTS`, `DEPENDS_ON` | Test → entity, entity → entity |
+| `SUPPORTED_BY` | Any node → Evidence |
+| `MODIFIES`, `REFERENCES` | Commit → File, Commit → unverified issue/PR reference |
+| `FIXES` | Reserved for a verified commit/PR → issue relationship |
+| `OBSERVED_IN` | Test → CIRun |
 
-- **Facts and guesses are separate.** Only relationships marked `resolved` become
-  edges. The others are `CandidateClaim` nodes with a `status` of `unresolved` or
-  `ambiguous`.
+- **Facts and guesses are separate.** Only code relationships marked `resolved`
+  become code edges. The others are `CandidateClaim` nodes with a `status` of
+  `unresolved` or `ambiguous`. Commit-message issue references are represented as
+  `IssueReference` nodes with `verified: false`; they do not create `FIXES` edges.
 - **Identifiers survive edits.** They depend on the repository name, file path and
   qualified name, not on lines or commits. Renaming or moving code creates a new
   node.
 - **Repeated facts share one edge.** Its `lines` property lists each occurrence.
   Line numbers start at zero, as in Tree-sitter.
-- **Facts are traceable.** They keep their `file_path`, `lines` and `extractors`,
-  and an edge can cite Evidence nodes in `evidence_uids`.
+- **Facts are traceable.** They keep their `file_path`, `lines`, `extractors`,
+  source relationship IDs, and serialized source locations with columns and a
+  hash of each source range. An edge can cite Evidence nodes in `evidence_uids`.
 - **Source text is not stored**, because it can contain secrets. Entities have a
-  `source_hash` instead.
+  `source_hash` instead. `code.json` is the source-evidence artifact and contains
+  base64-encoded Tree-sitter ranges; treat it as source code when sharing it.
+- **Collections are explicit.** Each snapshot records `complete`, `partial`,
+  `failed`, or `not_collected` for code, dependencies, tests, test results,
+  coverage, history, and evidence. Missing facts are closed only for collections
+  marked `complete`; incomplete or uncollected data cannot erase prior facts.
 
 ## Validity
 
@@ -76,9 +106,9 @@ Analyzed commits are numbered from 0 in `Commit.sequence`. Each fact has
 exclusive. A function added in commit 0, removed in 1 and restored in 2 has
 `valid_from: [0, 2]` and `valid_to: [1]`. Nothing is deleted.
 
-Events (`Commit`, `CIRun`, `Issue`, `PullRequest`, `Evidence`, `MODIFIES`, `FIXES`,
-`OBSERVED_IN`) stay valid once stored. Every other fact ends when a later snapshot
-does not contain it, so each snapshot must be complete.
+Events (`Commit`, `CIRun`, `IssueReference`, `Evidence`, `MODIFIES`, `FIXES`,
+`REFERENCES`, `OBSERVED_IN`) stay valid once stored. Other facts end only when
+their owning collection is complete and a later snapshot does not contain them.
 
 Other properties, including lines and hashes, only describe the latest commit in
 which the fact was present, numbered in `last_seen`.
@@ -113,13 +143,23 @@ RETURN a.qualified_name, b.qualified_name
 ## Adding tests, dependencies and evidence
 
 Export a JSON file in the format below and pass it with `--facts file.json`, or
-call `snapshot.with_facts(nodes, edges)` from Python.
+call `snapshot.with_facts(nodes, edges, {"tests": "complete"})` from Python.
+Only mark a collection complete when its collector finished successfully.
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "1.3",
   "repository": "my-project",
   "commit_hash": "<full hash>",
+  "snapshot_id": "commit:<full hash>",
+  "snapshot_kind": "committed",
+  "base_commit_hash": "<full hash>",
+  "collection_statuses": {
+    "code": "not_collected", "dependencies": "not_collected",
+    "tests": "complete", "test_results": "not_collected",
+    "coverage": "not_collected", "history": "not_collected",
+    "evidence": "not_collected"
+  },
   "nodes": [
     {"uid": "my-project|test:tests/test_a.py::test_f", "label": "Test",
      "properties": {"name": "test_f", "file_path": "tests/test_a.py"}},

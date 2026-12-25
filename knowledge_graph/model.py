@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import Literal
 
 from knowledge_graph.entity_ids import commit_uid, edge_uid
 from knowledge_graph.schema import (
+    COLLECTION_NAMES,
+    COLLECTION_STATUSES,
+    DEFAULT_COLLECTION_STATUSES,
     EDGE_TYPES,
     NODE_LABELS,
     RESERVED_PROPERTIES,
@@ -15,9 +19,20 @@ from knowledge_graph.schema import (
 
 # Neo4j properties can only hold primitives and lists of primitives.
 PropertyValue = str | int | float | bool | list[str] | list[int] | None
+CollectionStatus = Literal["complete", "partial", "failed", "not_collected"]
+SnapshotKind = Literal["committed", "isolated_worktree"]
 
 # Lists that are combined when two extractors report the same fact.
-_COMBINED_PROPERTIES = frozenset({"lines", "extractors", "evidence_uids"})
+_COMBINED_PROPERTIES = frozenset(
+    {
+        "lines",
+        "extractors",
+        "evidence_uids",
+        "relationship_ids",
+        "source_locations",
+        "collections",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -67,7 +82,7 @@ def _combine_properties(
 
 @dataclass(frozen=True)
 class GraphSnapshot:
-    """Everything known about one repository at one commit.
+    """Everything known about one repository at one immutable source snapshot.
 
     Construction fails on unknown labels or types, duplicate identifiers and
     references to missing nodes, so a stored snapshot is always consistent.
@@ -80,8 +95,49 @@ class GraphSnapshot:
     nodes: tuple[GraphNode, ...]
     edges: tuple[GraphEdge, ...]
     schema_version: str = SCHEMA_VERSION
+    collection_statuses: dict[str, CollectionStatus] = field(
+        default_factory=lambda: dict(DEFAULT_COLLECTION_STATUSES)
+    )
+    snapshot_id: str | None = None
+    snapshot_kind: SnapshotKind = "committed"
+    base_commit_hash: str | None = None
 
     def __post_init__(self) -> None:
+        if self.snapshot_id is None:
+            object.__setattr__(self, "snapshot_id", f"commit:{self.commit_hash}")
+        if self.base_commit_hash is None:
+            object.__setattr__(self, "base_commit_hash", self.commit_hash)
+        if self.snapshot_kind not in {"committed", "isolated_worktree"}:
+            raise ValueError(f"Unsupported snapshot kind {self.snapshot_kind!r}.")
+        if self.snapshot_kind == "committed":
+            if self.snapshot_id != f"commit:{self.commit_hash}":
+                raise ValueError(
+                    "Committed snapshot ID must match its commit hash."
+                )
+            if self.base_commit_hash != self.commit_hash:
+                raise ValueError(
+                    "A committed snapshot's base commit must match its commit hash."
+                )
+        elif (
+            not isinstance(self.snapshot_id, str)
+            or not self.snapshot_id.startswith("tree:")
+            or self.base_commit_hash != self.commit_hash
+        ):
+            raise ValueError(
+                "An isolated worktree snapshot requires a tree ID and its base commit."
+            )
+
+        if set(self.collection_statuses) != COLLECTION_NAMES:
+            raise ValueError(
+                "Collection statuses must specify exactly "
+                f"{sorted(COLLECTION_NAMES)}."
+            )
+        for name, status in self.collection_statuses.items():
+            if status not in COLLECTION_STATUSES:
+                raise ValueError(
+                    f"Unsupported status {status!r} for collection {name!r}."
+                )
+
         labels: dict[str, str] = {}
         for node in self.nodes:
             if node.label not in NODE_LABELS:
@@ -120,11 +176,29 @@ class GraphSnapshot:
         reserved = RESERVED_PROPERTIES.intersection(properties)
         if reserved:
             raise ValueError(f"Reserved properties {sorted(reserved)} on {uid!r}.")
+        collection = properties.get("collection")
+        if collection is not None and (
+            not isinstance(collection, str) or collection not in COLLECTION_NAMES
+        ):
+            raise ValueError(
+                f"Unknown collection {collection!r} on {uid!r}."
+            )
+        collections = properties.get("collections")
+        if collections is not None and (
+            not isinstance(collections, list)
+            or not collections
+            or any(
+                not isinstance(name, str) or name not in COLLECTION_NAMES
+                for name in collections
+            )
+        ):
+            raise ValueError(f"Invalid collections on {uid!r}.")
 
     def with_facts(
         self,
         nodes: Iterable[GraphNode] = (),
         edges: Iterable[GraphEdge] = (),
+        collection_statuses: Mapping[str, CollectionStatus] | None = None,
     ) -> GraphSnapshot:
         """Return a snapshot with extra facts, such as tests and evidence.
 
@@ -159,21 +233,55 @@ class GraphSnapshot:
                     ),
                 )
             merged_edges[edge.uid] = edge
+        statuses = dict(self.collection_statuses)
+        if collection_statuses is not None:
+            unknown = set(collection_statuses) - COLLECTION_NAMES
+            if unknown:
+                raise ValueError(
+                    f"Unknown collections: {sorted(unknown)}."
+                )
+            for name, status in collection_statuses.items():
+                if status not in COLLECTION_STATUSES:
+                    raise ValueError(
+                        f"Unsupported status {status!r} for collection {name!r}."
+                    )
+                if status != "not_collected":
+                    statuses[name] = status
+
         return replace(
             self,
             nodes=tuple(merged_nodes.values()),
             edges=tuple(merged_edges.values()),
+            collection_statuses=statuses,
         )
 
     def with_facts_from_dict(self, data: Mapping[str, object]) -> GraphSnapshot:
         """Add facts exported by another extractor in the ``to_dict`` format."""
         try:
+            if self.snapshot_kind == "isolated_worktree" and not {
+                "snapshot_id",
+                "snapshot_kind",
+                "base_commit_hash",
+            }.issubset(data):
+                raise ValueError(
+                    "Facts for an isolated worktree snapshot must identify "
+                    "the same snapshot."
+                )
             for key, expected in (
                 ("schema_version", self.schema_version),
                 ("repository", self.repository),
                 ("commit_hash", self.commit_hash),
             ):
                 if data[key] != expected:
+                    raise ValueError(
+                        f"Facts have {key} {data[key]!r}, expected {expected!r}."
+                    )
+            for key, expected in (
+                ("snapshot_id", self.snapshot_id),
+                ("snapshot_kind", self.snapshot_kind),
+                ("base_commit_hash", self.base_commit_hash),
+            ):
+                if key in data and data[key] != expected:
                     raise ValueError(
                         f"Facts have {key} {data[key]!r}, expected {expected!r}."
                     )
@@ -190,7 +298,12 @@ class GraphSnapshot:
                 )
                 for item in data.get("edges", [])
             ]
-            return self.with_facts(nodes, edges)
+            collection_statuses = data.get("collection_statuses")
+            if collection_statuses is not None and not isinstance(
+                collection_statuses, Mapping
+            ):
+                raise ValueError("Facts have invalid collection statuses.")
+            return self.with_facts(nodes, edges, collection_statuses)
         except KeyError as error:
             raise ValueError(f"Facts are missing the field {error}.") from error
         except (AttributeError, TypeError) as error:
@@ -202,6 +315,10 @@ class GraphSnapshot:
             "schema_version": self.schema_version,
             "repository": self.repository,
             "commit_hash": self.commit_hash,
+            "snapshot_id": self.snapshot_id,
+            "snapshot_kind": self.snapshot_kind,
+            "base_commit_hash": self.base_commit_hash,
+            "collection_statuses": dict(sorted(self.collection_statuses.items())),
             "nodes": [
                 {"uid": node.uid, "label": node.label, "properties": node.properties}
                 for node in self.nodes

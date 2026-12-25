@@ -10,6 +10,7 @@ Entities carry a hash of their source instead.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sys
 from collections import defaultdict
@@ -47,8 +48,11 @@ def _entity_properties(entity: CodeEntity) -> dict[str, PropertyValue]:
         "file_path": _text(entity.file_path),
         "start_line": entity.start_line,
         "end_line": entity.end_line,
+        "start_column": entity.start_column,
+        "end_column": entity.end_column,
         "source_hash": hashlib.sha256(entity.source_range).hexdigest(),
         "extractors": [_EXTRACTOR],
+        "collection": "code",
     }
     if entity.type != "module":
         properties["decorators"] = [
@@ -101,6 +105,22 @@ def _external_module(relationship: Relationship, local_names: set[str]) -> str |
     return module
 
 
+def _source_location(relationship: Relationship) -> str:
+    return json.dumps(
+        {
+            "relationship_id": relationship.id,
+            "file_path": _text(relationship.file_path),
+            "start_line": relationship.start_line,
+            "end_line": relationship.end_line,
+            "start_column": relationship.start_column,
+            "end_column": relationship.end_column,
+            "source_hash": hashlib.sha256(relationship.source_range).hexdigest(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def build_snapshot(
     analysis: RepositoryAnalysisResult, repository: str
 ) -> GraphSnapshot:
@@ -110,7 +130,13 @@ def build_snapshot(
     # Repeated facts, such as two calls to one function, share an edge that
     # lists the lines where the fact was observed.
     edge_lines: dict[tuple[str, str, str], list[int]] = defaultdict(list)
+    edge_relationships: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    edge_locations: dict[tuple[str, str, str], list[str]] = defaultdict(list)
     claim_lines: dict[tuple[str, str, str, str], list[int]] = defaultdict(list)
+    claim_relationships: dict[
+        tuple[str, str, str, str], list[str]
+    ] = defaultdict(list)
+    claim_locations: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
 
     for file in analysis.files:
         path = _text(file.file_path)
@@ -129,6 +155,7 @@ def build_snapshot(
                     extraction.parse_status.has_error if extraction else None
                 ),
                 "extractors": ["git"],
+                "collection": "code",
             },
         )
         edge_lines[("CONTAINS", repository, uid_of_file)] = []
@@ -139,16 +166,21 @@ def build_snapshot(
             nodes[uid] = GraphNode(
                 uid, ENTITY_LABELS[entity.type], _entity_properties(entity)
             )
-            edge_lines[("DEFINES", uid_of_file, uid)].append(entity.start_line)
+            edge_key = ("DEFINES", uid_of_file, uid)
+            edge_lines[edge_key].append(entity.start_line)
 
     local_names = _local_top_level_names([file.file_path for file in analysis.files])
     for extraction in analysis.extraction_results:
         for relationship in extraction.relationships:
             source_uid = node_uid(repository, relationship.source_entity_id)
             line = relationship.start_line
+            source_location = _source_location(relationship)
             if relationship.target_entity_id is not None:
                 target_uid = node_uid(repository, relationship.target_entity_id)
-                edge_lines[(relationship.type, source_uid, target_uid)].append(line)
+                edge_key = (relationship.type, source_uid, target_uid)
+                edge_lines[edge_key].append(line)
+                edge_relationships[edge_key].append(relationship.id)
+                edge_locations[edge_key].append(source_location)
                 continue
 
             if relationship.type == "IMPORTS":
@@ -163,9 +195,13 @@ def build_snapshot(
                             "is_standard_library": module.split(".")[0]
                             in sys.stdlib_module_names,
                             "extractors": [_EXTRACTOR],
+                            "collection": "code",
                         },
                     )
-                    edge_lines[("IMPORTS", source_uid, target_uid)].append(line)
+                    edge_key = ("IMPORTS", source_uid, target_uid)
+                    edge_lines[edge_key].append(line)
+                    edge_relationships[edge_key].append(relationship.id)
+                    edge_locations[edge_key].append(source_location)
                     continue
                 target = _import_target(relationship)
             else:
@@ -176,6 +212,14 @@ def build_snapshot(
             claim_lines[
                 (relationship.type, source_uid, target, relationship.resolution_status)
             ].append(line)
+            claim_key = (
+                relationship.type,
+                source_uid,
+                target,
+                relationship.resolution_status,
+            )
+            claim_relationships[claim_key].append(relationship.id)
+            claim_locations[claim_key].append(source_location)
 
     for (claim_type, source_uid, target, status), lines in claim_lines.items():
         digest = hashlib.sha256(
@@ -192,6 +236,13 @@ def build_snapshot(
                 "lines": sorted(lines),
                 "file_path": nodes[source_uid].properties["file_path"],
                 "extractors": [_EXTRACTOR],
+                "collection": "code",
+                "relationship_ids": sorted(claim_relationships[
+                    (claim_type, source_uid, target, status)
+                ]),
+                "source_locations": sorted(claim_locations[
+                    (claim_type, source_uid, target, status)
+                ]),
             },
         )
         edge_lines[("ABOUT", uid, source_uid)] = []
@@ -212,8 +263,27 @@ def build_snapshot(
                     ].properties["file_path"],
                     "lines": sorted(lines),
                     "extractors": ["git" if source_uid == repository else _EXTRACTOR],
+                    "collection": "code",
+                    "relationship_ids": sorted(
+                        edge_relationships[(edge_type, source_uid, target_uid)]
+                    ),
+                    "source_locations": sorted(
+                        edge_locations[(edge_type, source_uid, target_uid)]
+                    ),
                 },
             )
             for (edge_type, source_uid, target_uid), lines in edge_lines.items()
         ),
+        collection_statuses={
+            "code": "complete",
+            "dependencies": "not_collected",
+            "tests": "not_collected",
+            "test_results": "not_collected",
+            "coverage": "not_collected",
+            "history": "not_collected",
+            "evidence": "not_collected",
+        },
+        snapshot_id=analysis.snapshot_id or f"commit:{analysis.commit_hash}",
+        snapshot_kind=analysis.snapshot_kind,
+        base_commit_hash=analysis.base_commit_hash or analysis.commit_hash,
     )

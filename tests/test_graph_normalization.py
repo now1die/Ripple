@@ -7,8 +7,10 @@ from pathlib import Path
 import pytest
 
 from knowledge_graph.__main__ import main
+from knowledge_graph.graph_store import GraphStore
 from knowledge_graph.ingest import snapshot_repository
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
+from knowledge_graph.versioning import GraphStoreError
 
 
 def _git(path: Path, *arguments: str) -> None:
@@ -87,9 +89,18 @@ def test_resolved_relationships_are_facts_and_others_are_claims(tmp_path: Path) 
 
     assert _edges(snapshot, "CALLS") == {("b", "a.f")}
     calls = [edge for edge in snapshot.edges if edge.type == "CALLS"]
-    assert calls[0].properties == {
-        "file_path": "b.py", "lines": [1, 2], "extractors": ["tree-sitter-python"],
-    }
+    assert calls[0].properties["file_path"] == "b.py"
+    assert calls[0].properties["lines"] == [1, 2]
+    assert calls[0].properties["extractors"] == ["tree-sitter-python"]
+    assert calls[0].properties["collection"] == "code"
+    assert len(calls[0].properties["relationship_ids"]) == 2
+    locations = [
+        json.loads(value)
+        for value in calls[0].properties["source_locations"]
+    ]
+    assert {location["start_line"] for location in locations} == {1, 2}
+    assert all(location["relationship_id"] in calls[0].properties["relationship_ids"]
+               for location in locations)
     assert _claims(snapshot) == {
         ("CALLS", "missing", "unresolved"),
         ("CALLS", "d", "ambiguous"),
@@ -164,6 +175,12 @@ def test_uncommitted_changes_are_not_included(tmp_path: Path) -> None:
         ([GraphNode("demo|x", "Bogus")], [], "Unknown node label"),
         ([GraphNode("x", "Test")], [], "not prefixed"),
         ([GraphNode("demo|x", "Test", {"uid": "y"})], [], "Reserved properties"),
+        ([GraphNode("demo|x", "Test", {"collection": "unknown"})], [],
+         "Unknown collection"),
+        ([GraphNode("demo|x", "Test", {"collections": ["code", "unknown"]})], [],
+         "Invalid collections"),
+        ([GraphNode("demo|x", "Test", {"collections": []})], [],
+         "Invalid collections"),
         ([GraphNode("demo|x", "Test"), GraphNode("demo|x", "File")], [],
          "Conflicting labels"),
         ([GraphNode("demo|x", "Test", {"name": n}) for n in "ab"], [],
@@ -209,21 +226,36 @@ def test_same_fact_from_two_extractors_is_combined(tmp_path: Path) -> None:
     merged = snapshot.with_facts([evidence], [again])
 
     calls = [edge for edge in merged.edges if edge.type == "CALLS"]
-    assert [edge.properties for edge in calls] == [
-        {
-            "file_path": "a.py",
-            "lines": [1, 7],
-            "extractors": ["other", "tree-sitter-python"],
-            "evidence_uids": [evidence.uid],
-        }
-    ]
+    assert len(calls) == 1
+    assert calls[0].properties["file_path"] == "a.py"
+    assert calls[0].properties["lines"] == [1, 7]
+    assert calls[0].properties["extractors"] == ["other", "tree-sitter-python"]
+    assert calls[0].properties["evidence_uids"] == [evidence.uid]
+    assert calls[0].properties["collection"] == "code"
+    assert calls[0].properties["relationship_ids"]
+    assert calls[0].properties["source_locations"]
 
 
 def test_cli_adds_facts_from_json(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path / "r", {"a.py": "def f(): pass\n"})
     function = next(node for node in snapshot.nodes if node.label == "Function")
     test = GraphNode("demo|test:t", "Test", {"name": "t"})
-    extra = GraphSnapshot("demo", snapshot.commit_hash, (test,), ()).to_dict()
+    extra_statuses = {
+        "code": "not_collected",
+        "dependencies": "not_collected",
+        "tests": "complete",
+        "test_results": "not_collected",
+        "coverage": "not_collected",
+        "history": "not_collected",
+        "evidence": "not_collected",
+    }
+    extra = GraphSnapshot(
+        "demo",
+        snapshot.commit_hash,
+        (test,),
+        (),
+        collection_statuses=extra_statuses,
+    ).to_dict()
     extra["edges"] = [
         {"type": "TESTS", "source_uid": test.uid, "target_uid": function.uid}
     ]
@@ -235,7 +267,11 @@ def test_cli_adds_facts_from_json(tmp_path: Path) -> None:
     ]
 
     assert main(arguments) == 0
-    expected = snapshot.with_facts([test], [GraphEdge("TESTS", test.uid, function.uid)])
+    expected = snapshot.with_facts(
+        [test],
+        [GraphEdge("TESTS", test.uid, function.uid)],
+        {"tests": "complete"},
+    )
     assert json.loads(output.read_text()) == expected.to_dict()
 
 
@@ -268,3 +304,35 @@ def test_cli_writes_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
 def test_cli_reports_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([str(tmp_path / "missing")]) == 1
     assert "git rev-parse failed" in capsys.readouterr().err
+
+
+def test_isolated_worktree_snapshot_cannot_be_stored_as_a_commit() -> None:
+    snapshot = GraphSnapshot(
+        "demo",
+        "0" * 40,
+        (),
+        (),
+        snapshot_id="tree:" + "1" * 40,
+        snapshot_kind="isolated_worktree",
+        base_commit_hash="0" * 40,
+    )
+
+    with pytest.raises(GraphStoreError, match="cannot be stored as committed"):
+        GraphStore(object()).write(snapshot, expected_latest=None)
+
+
+def test_isolated_worktree_rejects_facts_without_snapshot_identity() -> None:
+    snapshot = GraphSnapshot(
+        "demo",
+        "0" * 40,
+        (),
+        (),
+        snapshot_id="tree:" + "1" * 40,
+        snapshot_kind="isolated_worktree",
+        base_commit_hash="0" * 40,
+    )
+    facts = snapshot.to_dict()
+    facts.pop("snapshot_id")
+
+    with pytest.raises(ValueError, match="must identify the same snapshot"):
+        snapshot.with_facts_from_dict(facts)

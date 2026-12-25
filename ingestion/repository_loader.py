@@ -40,12 +40,19 @@ class NoCommitError(RepositoryLoadError):
 class UnsupportedSubmoduleError(RepositoryLoadError):
     """Raised when a committed tree contains a submodule gitlink."""
 
-    def __init__(self, path: str, commit_hash: str, object_id: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        commit_hash: str,
+        object_id: str,
+        snapshot_id: str | None = None,
+    ) -> None:
         self.path = path
         self.commit_hash = commit_hash
         self.object_id = object_id
+        self.snapshot_id = snapshot_id or f"commit:{commit_hash}"
         super().__init__(
-            f"Committed submodule at {path!r} in {commit_hash} is unsupported "
+            f"Submodule at {path!r} in snapshot {self.snapshot_id} is unsupported "
             f"(gitlink {object_id})."
         )
 
@@ -53,12 +60,19 @@ class UnsupportedSubmoduleError(RepositoryLoadError):
 class UnsupportedSymbolicLinkError(RepositoryLoadError):
     """Raised when a committed tree contains a symbolic link."""
 
-    def __init__(self, path: str, commit_hash: str, object_id: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        commit_hash: str,
+        object_id: str,
+        snapshot_id: str | None = None,
+    ) -> None:
         self.path = path
         self.commit_hash = commit_hash
         self.object_id = object_id
+        self.snapshot_id = snapshot_id or f"commit:{commit_hash}"
         super().__init__(
-            f"Committed symbolic link at {path!r} in {commit_hash} is unsupported "
+            f"Symbolic link at {path!r} in snapshot {self.snapshot_id} is unsupported "
             f"(blob {object_id})."
         )
 
@@ -78,6 +92,7 @@ class RepositorySnapshot:
 
     commit_hash: str
     files: dict[str, bytes]
+    snapshot_id: str | None = None
 
 
 def _run_git(
@@ -106,7 +121,9 @@ def _run_git(
 def _tree_blob_entries(
     tree_output: bytes,
     commit_hash: str,
+    snapshot_id: str | None = None,
 ) -> list[tuple[str, bytes]]:
+    snapshot_reference = snapshot_id or f"commit:{commit_hash}"
     entries: list[tuple[str, bytes]] = []
     for record in tree_output.split(b"\0"):
         if not record:
@@ -115,7 +132,8 @@ def _tree_blob_entries(
         fields = metadata.split()
         if not separator or len(fields) != 3:
             raise RepositoryLoadError(
-                f"Could not parse git ls-tree output for commit {commit_hash}."
+                f"Could not parse git ls-tree output for snapshot "
+                f"{snapshot_reference}."
             )
 
         mode, object_type, object_id = fields
@@ -125,17 +143,19 @@ def _tree_blob_entries(
                 path,
                 commit_hash,
                 object_id.decode("ascii", errors="replace"),
+                snapshot_reference,
             )
         if mode == b"120000":
             raise UnsupportedSymbolicLinkError(
                 path,
                 commit_hash,
                 object_id.decode("ascii", errors="replace"),
+                snapshot_reference,
             )
         if object_type != b"blob":
             raise RepositoryLoadError(
                 f"Unsupported Git tree entry type {object_type!r} "
-                f"for {path!r} in commit {commit_hash}."
+                f"for {path!r} in snapshot {snapshot_reference}."
             )
         entries.append((path, object_id))
     return entries
@@ -262,4 +282,58 @@ def load_repository(repository_path: str | Path) -> RepositorySnapshot:
     entries = _tree_blob_entries(tree_output, commit_hash)
     files = _read_tree_blobs(root, entries)
 
-    return RepositorySnapshot(commit_hash=commit_hash, files=files)
+    return RepositorySnapshot(
+        commit_hash=commit_hash,
+        files=files,
+        snapshot_id=f"commit:{commit_hash}",
+    )
+
+
+def load_tree_snapshot(
+    repository_path: str | Path,
+    tree_hash: str,
+    base_commit_hash: str,
+) -> RepositorySnapshot:
+    """Load an immutable Git tree while retaining its base commit provenance."""
+    root = Path(repository_path)
+    if not root.exists():
+        raise RepositoryLoadError(f"Repository path does not exist: {root}")
+    if not root.is_dir():
+        raise RepositoryLoadError(f"Repository path is not a directory: {root}")
+    is_working_tree = _run_git(root, "rev-parse", "--is-inside-work-tree")
+    if is_working_tree.strip() != b"true":
+        raise RepositoryLoadError(f"Path is not a Git working tree: {root}")
+
+    verified_base = (
+        _run_git(root, "rev-parse", "--verify", f"{base_commit_hash}^{{commit}}")
+        .decode("ascii")
+        .strip()
+    )
+    if verified_base != base_commit_hash:
+        raise RepositoryLoadError(
+            f"Base commit {base_commit_hash!r} resolved unexpectedly to "
+            f"{verified_base!r}."
+        )
+    tree_type = _run_git(root, "cat-file", "-t", tree_hash).strip()
+    if tree_type != b"tree":
+        raise RepositoryLoadError(
+            f"Git object {tree_hash!r} is {tree_type.decode(errors='replace')!r}, "
+            "not a tree."
+        )
+
+    snapshot_id = f"tree:{tree_hash}"
+    tree_output = _run_git(
+        root,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        tree_hash,
+    )
+    entries = _tree_blob_entries(tree_output, base_commit_hash, snapshot_id)
+    files = _read_tree_blobs(root, entries)
+    return RepositorySnapshot(
+        commit_hash=base_commit_hash,
+        files=files,
+        snapshot_id=snapshot_id,
+    )

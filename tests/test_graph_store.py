@@ -149,8 +149,22 @@ def test_storing_the_same_commit_again_changes_nothing(
 def test_facts_dropped_when_rewriting_a_commit_are_not_valid_at_it(
     store: GraphStore, history: SnapshotHistory, name: str
 ) -> None:
-    node = GraphNode(f"{name}|x", "Test")
-    empty = GraphSnapshot(name, "a" * 40, (), ())
+    node = GraphNode(f"{name}|x", "Test", {"collection": "tests"})
+    empty = GraphSnapshot(
+        name,
+        "a" * 40,
+        (),
+        (),
+        collection_statuses={
+            "code": "not_collected",
+            "dependencies": "not_collected",
+            "tests": "complete",
+            "test_results": "not_collected",
+            "coverage": "not_collected",
+            "history": "not_collected",
+            "evidence": "not_collected",
+        },
+    )
     latest = store.write(empty.with_facts([node]), None)
 
     store.write(empty, latest)

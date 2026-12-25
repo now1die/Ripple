@@ -28,6 +28,7 @@ class _ModuleRecord:
     file_path: str
     module_path: str
     import_name: str | None
+    import_names: tuple[str, ...]
     symbols: dict[str, tuple[CodeEntity, ...]]
 
 
@@ -63,6 +64,11 @@ def _module_path(file_path: str) -> str:
     return path.as_posix()
 
 
+def _valid_package_directory(directory: PurePosixPath, python_files: set[str]) -> bool:
+    module_path = directory.with_suffix(".py").as_posix()
+    return module_path not in python_files
+
+
 def _importable_module_name(
     file_path: str,
     python_files: set[str],
@@ -80,13 +86,43 @@ def _importable_module_name(
         package_directories = directories
 
     for index in range(1, len(package_directories) + 1):
-        package_init = PurePosixPath(
-            *package_directories[:index], "__init__.py"
-        ).as_posix()
-        if package_init not in python_files:
+        directory = PurePosixPath(*package_directories[:index])
+        if not _valid_package_directory(directory, python_files):
             return None
 
     return ".".join(module_parts) or None
+
+
+def _source_package_roots(
+    python_files: set[str],
+) -> dict[str, tuple[set[str], set[str]]]:
+    roots_by_package: dict[str, set[str]] = defaultdict(set)
+    for file_path in python_files:
+        directories = PurePosixPath(file_path).parts[:-1]
+        if len(directories) < 2:
+            continue
+        source_root, package_name = directories[:2]
+        package_path = PurePosixPath(source_root, package_name)
+        if (
+            PurePosixPath(source_root, "__init__.py").as_posix() in python_files
+            or not _valid_package_directory(package_path, python_files)
+        ):
+            continue
+        roots_by_package[package_name].add(source_root)
+
+    source_roots: dict[str, tuple[set[str], set[str]]] = {}
+    for package_name, roots in roots_by_package.items():
+        if len(roots) > 1:
+            regular_roots = {
+                source_root
+                for source_root in roots
+                if PurePosixPath(
+                    source_root, package_name, "__init__.py"
+                ).as_posix()
+                in python_files
+            }
+            source_roots[package_name] = (roots, regular_roots)
+    return source_roots
 
 
 class _ModuleIndex:
@@ -106,6 +142,7 @@ class _ModuleIndex:
                 python_files.add(file_path)
 
         self.python_files = python_files
+        source_package_roots = _source_package_roots(python_files)
         self.records: list[_ModuleRecord] = []
         self.by_file_path: dict[str, list[_ModuleRecord]] = defaultdict(list)
         self.by_module_path: dict[str, list[_ModuleRecord]] = defaultdict(list)
@@ -132,21 +169,70 @@ class _ModuleIndex:
                         symbols[entity.name].append(entity)
 
             self.scope_entities[module.id] = module
+            import_name = _importable_module_name(file_path, python_files)
+            import_names = tuple(
+                dict.fromkeys(
+                    name
+                    for name in (
+                        import_name,
+                        *self._source_root_import_names(
+                            file_path, python_files, source_package_roots
+                        ),
+                    )
+                    if name is not None
+                )
+            )
             record = _ModuleRecord(
                 entity=module,
                 result=result,
                 file_path=file_path,
                 module_path=_module_path(file_path),
-                import_name=_importable_module_name(file_path, python_files),
+                import_name=import_name,
+                import_names=import_names,
                 symbols={name: tuple(items) for name, items in symbols.items()},
             )
             self.records.append(record)
             self.by_file_path[file_path].append(record)
             self.by_module_path[record.module_path].append(record)
             self.by_qualified_name[module.qualified_name].append(record)
-            if record.import_name is not None:
-                self.by_import_name[record.import_name].append(record)
-                self.by_qualified_name[record.import_name].append(record)
+            for import_name in record.import_names:
+                self.by_import_name[import_name].append(record)
+                self.by_qualified_name[import_name].append(record)
+
+    @staticmethod
+    def _source_root_import_names(
+        file_path: str,
+        python_files: set[str],
+        source_package_roots: dict[str, tuple[set[str], set[str]]],
+    ) -> tuple[str, ...]:
+        path = PurePosixPath(file_path)
+        if path.suffix.casefold() != ".py":
+            return ()
+        directories = path.parts[:-1]
+        if len(directories) < 2:
+            return ()
+
+        source_root, package_name = directories[:2]
+        roots = source_package_roots.get(package_name)
+        if roots is None:
+            return ()
+        all_roots, regular_roots = roots
+        visible_roots = regular_roots or all_roots
+        if source_root not in visible_roots:
+            return ()
+        package_directories = directories[1:]
+        for index in range(1, len(package_directories) + 1):
+            directory = PurePosixPath(*package_directories[:index])
+            if not _valid_package_directory(
+                PurePosixPath(source_root, directory), python_files
+            ):
+                return ()
+        module_parts = (
+            package_directories
+            if path.name.casefold() == "__init__.py"
+            else (*package_directories, path.stem)
+        )
+        return (".".join(module_parts),) if module_parts else ()
 
     @staticmethod
     def _unique_record(records: Iterable[_ModuleRecord]) -> _ModuleRecord | None:
@@ -228,8 +314,8 @@ def _package_context(
     if not package_parts:
         return None
     for index in range(1, len(package_parts) + 1):
-        package_init = PurePosixPath(*package_parts[:index], "__init__.py").as_posix()
-        if package_init not in python_files:
+        directory = PurePosixPath(*package_parts[:index])
+        if not _valid_package_directory(directory, python_files):
             return None
     return package_parts
 
@@ -276,6 +362,21 @@ def _resolve_import_target(
             return None, module_name, "unresolved"
         return module.entity, module_name, "resolved"
     if not isinstance(imported_symbol, str) or imported_symbol == "*":
+        return None, module_name, "unresolved"
+
+    if not module_candidates:
+        submodule_name = (
+            f"{module_name}.{imported_symbol}" if module_name else imported_symbol
+        )
+        submodule_candidates = {
+            record.entity.id: record
+            for record in index.by_import_name.get(submodule_name, ())
+        }
+        if len(submodule_candidates) > 1:
+            return None, module_name, "ambiguous"
+        submodule = index.module_by_import_name(submodule_name)
+        if submodule is not None:
+            return submodule.entity, module_name, "resolved"
         return None, module_name, "unresolved"
 
     if len(module_candidates) > 1:
@@ -376,7 +477,17 @@ def _binding_for_import(
         )
         if target_module is not None:
             kind = "module"
-            target_module_name = target_module.import_name
+            symbol_name = imported_symbol if isinstance(imported_symbol, str) else None
+            requested_submodule = (
+                f"{resolved_module_name}.{symbol_name}"
+                if resolved_module_name and symbol_name
+                else None
+            )
+            target_module_name = (
+                requested_submodule
+                if requested_submodule in target_module.import_names
+                else target_module.import_name
+            )
 
     return _ImportBinding(
         scope_entity_id=relationship.source_entity_id,
@@ -655,6 +766,7 @@ def _method_receiver_target(
     call: Relationship,
     callable_name: str,
     index: _ModuleIndex,
+    bases_by_class: dict[str, list[tuple[str | None, ResolutionStatus]]],
 ) -> tuple[CodeEntity | None, bool]:
     parts = callable_name.split(".")
     if len(parts) != 2 or not all(part.isidentifier() for part in parts):
@@ -700,17 +812,16 @@ def _method_receiver_target(
             class_id = current.attributes.get("parent_entity_id")
             if not isinstance(class_id, str):
                 return None, False
-            methods = [
-                entity
-                for entity in index.definitions_by_parent.get(
-                    (class_id, method_name), []
-                )
-                if entity.type == "method"
-            ]
-            unique = {entity.id: entity for entity in methods}
-            if len(unique) > 1:
-                return None, True
-            return (next(iter(unique.values())), False) if unique else (None, False)
+            target_id, ambiguous = _inherited_method_target(
+                class_id,
+                method_name,
+                index,
+                bases_by_class,
+            )
+            return (
+                index.entities_by_id[target_id] if target_id is not None else None,
+                ambiguous,
+            )
 
         if receiver_symbol is not None:
             if receiver_symbol.is_free():
@@ -721,6 +832,66 @@ def _method_receiver_target(
         parent_id = current.attributes.get("parent_entity_id")
         current_id = parent_id if isinstance(parent_id, str) else None
     return None, False
+
+
+def _inherited_method_target(
+    class_id: str,
+    method_name: str,
+    index: _ModuleIndex,
+    bases_by_class: dict[str, list[tuple[str | None, ResolutionStatus]]],
+) -> tuple[str | None, bool]:
+    direct_methods = [
+        entity
+        for entity in index.definitions_by_parent.get((class_id, method_name), ())
+        if entity.type == "method"
+    ]
+    direct_ids = {entity.id for entity in direct_methods}
+    if len(direct_ids) > 1:
+        return None, True
+    if direct_ids:
+        return next(iter(direct_ids)), False
+
+    def visit(current_class_id: str, visited: frozenset[str]) -> tuple[set[str], bool, bool]:
+        if current_class_id in visited:
+            return set(), True, False
+        next_visited = visited | {current_class_id}
+        candidates: set[str] = set()
+        unknown = False
+        ambiguous = False
+        for base_id, status in bases_by_class.get(current_class_id, ()):
+            if status == "ambiguous":
+                ambiguous = True
+                continue
+            if status != "resolved" or base_id is None:
+                unknown = True
+                continue
+            base_methods = [
+                entity
+                for entity in index.definitions_by_parent.get(
+                    (base_id, method_name), ()
+                )
+                if entity.type == "method"
+            ]
+            base_ids = {entity.id for entity in base_methods}
+            if len(base_ids) > 1:
+                ambiguous = True
+            elif base_ids:
+                candidates.update(base_ids)
+            else:
+                nested, nested_unknown, nested_ambiguous = visit(
+                    base_id, next_visited
+                )
+                candidates.update(nested)
+                unknown = unknown or nested_unknown
+                ambiguous = ambiguous or nested_ambiguous
+        return candidates, unknown, ambiguous
+
+    candidates, unknown, ambiguous = visit(class_id, frozenset())
+    if ambiguous or len(candidates) > 1:
+        return None, True
+    if unknown or not candidates:
+        return None, False
+    return next(iter(candidates)), False
 
 
 def _resolve_module_attribute_target(
@@ -846,6 +1017,7 @@ def _resolve_call_target(
     index: _ModuleIndex,
     bindings_by_scope: dict[tuple[str, str], list[_ImportBinding]],
     wildcard_scopes: set[str],
+    bases_by_class: dict[str, list[tuple[str | None, ResolutionStatus]]],
 ) -> tuple[str | None, ResolutionStatus]:
     attributes = call.attributes
     callable_name = attributes.get("callable_name")
@@ -867,7 +1039,12 @@ def _resolve_call_target(
             return target.id, "resolved"
         if ambiguous:
             return None, "ambiguous"
-        target, ambiguous = _method_receiver_target(call, callable_name, index)
+        target, ambiguous = _method_receiver_target(
+            call,
+            callable_name,
+            index,
+            bases_by_class,
+        )
         if target is not None:
             return target.id, "resolved"
         return None, "ambiguous" if ambiguous else "unresolved"
@@ -915,9 +1092,17 @@ def _prepare_call_resolutions(
     extraction_results: tuple[ExtractionResult, ...],
     index: _ModuleIndex,
     bindings: list[_ImportBinding],
+    inheritance_targets: dict[int, tuple[str | None, ResolutionStatus]],
 ) -> dict[int, tuple[str | None, ResolutionStatus]]:
     bindings_by_scope, wildcard_scopes = _index_import_bindings(bindings)
     _prepare_scope_symbols(index)
+    bases_by_class: dict[str, list[tuple[str | None, ResolutionStatus]]] = defaultdict(list)
+    for result in extraction_results:
+        for relationship in result.relationships:
+            if relationship.type == "INHERITS":
+                bases_by_class[relationship.source_entity_id].append(
+                    inheritance_targets.get(id(relationship), (None, "unresolved"))
+                )
 
     targets: dict[int, tuple[str | None, ResolutionStatus]] = {}
     for result in extraction_results:
@@ -928,6 +1113,7 @@ def _prepare_call_resolutions(
                     index,
                     bindings_by_scope,
                     wildcard_scopes,
+                    bases_by_class,
                 )
     return targets
 
@@ -965,9 +1151,11 @@ def resolve_cross_file_relationships(
     results = tuple(extraction_results)
     index = _ModuleIndex(results)
     import_targets, import_bindings = _prepare_import_resolutions(results, index)
-    call_targets = _prepare_call_resolutions(results, index, import_bindings)
     inheritance_targets = _prepare_inheritance_resolutions(
         results, index, import_bindings
+    )
+    call_targets = _prepare_call_resolutions(
+        results, index, import_bindings, inheritance_targets
     )
     valid_entity_ids = set(index.entities_by_id)
     updated_results: list[ExtractionResult] = []

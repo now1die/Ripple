@@ -339,18 +339,195 @@ def test_leaves_relative_import_unresolved_without_package_context(
     results = _resolve(
         tmp_path,
         {
-            "app/main.py": "from .helpers import work\nwork()\n",
-            "app/helpers.py": "def work():\n    pass\n",
+            "main.py": "from .helpers import work\nwork()\n",
+            "helpers.py": "def work():\n    pass\n",
         },
     )
 
     imported = _relationship_for(
-        results, "app/main.py", "IMPORTS", imported_symbol="work"
+        results, "main.py", "IMPORTS", imported_symbol="work"
     )
-    call = _relationship_for(results, "app/main.py", "CALLS", callable_name="work")
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="work")
     assert imported.target_entity_id is None
     assert imported.resolution_status == "unresolved"
     assert call.target_entity_id is None
+
+
+def test_resolves_namespace_package_portions_across_source_roots(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "src_one/acme/left.py": "def left():\n    pass\n",
+            "src_two/acme/right.py": "def right():\n    pass\n",
+            "main.py": (
+                "from acme.left import left\n"
+                "from acme import right as right_module\n"
+                "left()\n"
+                "right_module.right()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["left"].resolution_status == "resolved"
+    assert calls["left"].target_entity_id == _entity(
+        results, "src_one/acme/left.py", "function", "left"
+    ).id
+    assert calls["right_module.right"].resolution_status == "resolved"
+    assert calls["right_module.right"].target_entity_id == _entity(
+        results, "src_two/acme/right.py", "function", "right"
+    ).id
+
+
+def test_resolves_nested_namespace_package_and_relative_imports(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "src_one/acme/plugins/helpers.py": "def helper():\n    pass\n",
+            "src_one/acme/plugins/first.py": (
+                "from .helpers import helper\n"
+                "def first():\n"
+                "    helper()\n"
+            ),
+            "src_two/acme/plugins/second.py": "def second():\n    pass\n",
+            "main.py": (
+                "from acme.plugins.first import first\n"
+                "from acme.plugins.second import second\n"
+                "first()\n"
+                "second()\n"
+            ),
+        },
+    )
+
+    relative_import = _relationship_for(
+        results,
+        "src_one/acme/plugins/first.py",
+        "IMPORTS",
+        imported_symbol="helper",
+    )
+    relative_call = _relationship_for(
+        results,
+        "src_one/acme/plugins/first.py",
+        "CALLS",
+        callable_name="helper",
+    )
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+
+    assert relative_import.resolution_status == "resolved"
+    assert relative_call.target_entity_id == _entity(
+        results, "src_one/acme/plugins/helpers.py", "function", "helper"
+    ).id
+    assert calls["first"].resolution_status == "resolved"
+    assert calls["second"].resolution_status == "resolved"
+
+
+def test_competing_namespace_portions_make_imports_ambiguous(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "src_one/acme/widgets.py": "def build():\n    pass\n",
+            "src_two/acme/widgets.py": "def build():\n    pass\n",
+            "main.py": (
+                "from acme.widgets import build\n"
+                "from acme import widgets\n"
+                "build()\n"
+                "widgets.build()\n"
+            ),
+        },
+    )
+
+    imports = _relationships(results, "main.py", "IMPORTS")
+    calls = _relationships(results, "main.py", "CALLS")
+    assert len(imports) == 2
+    assert all(
+        relationship.resolution_status == "ambiguous"
+        and relationship.target_entity_id is None
+        for relationship in imports
+    )
+    assert len(calls) == 2
+    assert all(
+        relationship.resolution_status == "ambiguous"
+        and relationship.target_entity_id is None
+        for relationship in calls
+    )
+
+
+def test_namespace_packages_can_contain_regular_subpackages(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "workspace/acme/regular/__init__.py": "def regular():\n    pass\n",
+            "workspace/acme/regular/child.py": "def child():\n    pass\n",
+            "workspace/acme/loose.py": "def loose():\n    pass\n",
+            "main.py": (
+                "from workspace.acme.regular.child import child\n"
+                "from workspace.acme.loose import loose\n"
+                "child()\n"
+                "loose()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["child"].target_entity_id == _entity(
+        results, "workspace/acme/regular/child.py", "function", "child"
+    ).id
+    assert calls["loose"].target_entity_id == _entity(
+        results, "workspace/acme/loose.py", "function", "loose"
+    ).id
+
+
+def test_regular_package_precedes_namespace_portions_from_other_roots(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "src_one/acme/__init__.py": "def regular():\n    pass\n",
+            "src_one/acme/inside.py": "def inside():\n    pass\n",
+            "src_two/acme/other.py": "def other():\n    pass\n",
+            "main.py": (
+                "from acme import regular\n"
+                "from acme.inside import inside\n"
+                "from acme.other import other\n"
+                "regular()\n"
+                "inside()\n"
+                "other()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["regular"].resolution_status == "resolved"
+    assert calls["regular"].target_entity_id == _entity(
+        results, "src_one/acme/__init__.py", "function", "regular"
+    ).id
+    assert calls["inside"].resolution_status == "resolved"
+    assert calls["inside"].target_entity_id == _entity(
+        results, "src_one/acme/inside.py", "function", "inside"
+    ).id
+    assert calls["other"].resolution_status == "unresolved"
+    assert calls["other"].target_entity_id is None
 
 
 def test_duplicate_function_names_in_other_modules_resolve_by_import_path(
@@ -550,6 +727,144 @@ def test_resolves_self_method_but_not_arbitrary_attribute_call(
     assert calls["obj.helper()"].target_entity_id is None
 
 
+def test_resolves_single_inherited_method(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Base:\n"
+                "    def run(self):\n"
+                "        pass\n"
+                "class Child(Base):\n"
+                "    def invoke(self):\n"
+                "        self.run()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="self.run")
+    assert call.resolution_status == "resolved"
+    assert call.target_entity_id == _entity(
+        results, "main.py", "method", "run"
+    ).id
+
+
+def test_resolves_method_through_multilevel_inheritance(tmp_path: Path) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Root:\n"
+                "    def run(self):\n"
+                "        pass\n"
+                "class Middle(Root):\n"
+                "    pass\n"
+                "class Leaf(Middle):\n"
+                "    def invoke(self):\n"
+                "        self.run()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="self.run")
+    assert call.resolution_status == "resolved"
+    assert call.target_entity_id == _entity(
+        results, "main.py", "method", "run"
+    ).id
+
+
+def test_subclass_override_takes_precedence_for_method_calls(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Base:\n"
+                "    def run(self):\n"
+                "        pass\n"
+                "class Child(Base):\n"
+                "    def run(self):\n"
+                "        pass\n"
+                "    def invoke(self):\n"
+                "        self.run()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="self.run")
+    child_id = _entity(results, "main.py", "class", "Child").id
+    child_methods = [
+        entity
+        for entity in _result_for(results, "main.py").entities
+        if entity.type == "method"
+        and entity.name == "run"
+        and entity.attributes["parent_entity_id"] == child_id
+    ]
+    assert len(child_methods) == 1
+    assert call.resolution_status == "resolved"
+    assert call.target_entity_id == child_methods[0].id
+
+
+def test_multiple_inheritance_resolves_unique_methods_and_marks_competition(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Left:\n"
+                "    def left(self):\n"
+                "        pass\n"
+                "    def shared(self):\n"
+                "        pass\n"
+                "class Right:\n"
+                "    def right(self):\n"
+                "        pass\n"
+                "    def shared(self):\n"
+                "        pass\n"
+                "class Child(Left, Right):\n"
+                "    def invoke(self):\n"
+                "        self.left()\n"
+                "        self.shared()\n"
+            ),
+        },
+    )
+
+    calls = {
+        relationship.attributes["callable_name"]: relationship
+        for relationship in _relationships(results, "main.py", "CALLS")
+    }
+    assert calls["self.left"].resolution_status == "resolved"
+    assert calls["self.left"].target_entity_id == _entity(
+        results, "main.py", "method", "left"
+    ).id
+    assert calls["self.shared"].resolution_status == "ambiguous"
+    assert calls["self.shared"].target_entity_id is None
+
+
+def test_unknown_base_does_not_guess_inherited_method_target(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "main.py": (
+                "class Known:\n"
+                "    def run(self):\n"
+                "        pass\n"
+                "class Child(Known, MissingBase):\n"
+                "    def invoke(self):\n"
+                "        self.run()\n"
+            ),
+        },
+    )
+
+    call = _relationship_for(results, "main.py", "CALLS", callable_name="self.run")
+    assert call.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+
+
 def test_staticmethod_receiver_name_does_not_resolve_to_class_method(
     tmp_path: Path,
 ) -> None:
@@ -602,6 +917,68 @@ def test_external_missing_wildcard_and_dynamic_imports_remain_unresolved(
     assert calls
     assert all(relationship.target_entity_id is None for relationship in calls)
     assert all(relationship.resolution_status == "unresolved" for relationship in calls)
+
+
+def test_competing_wildcard_reexports_remain_unresolved(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "first/__init__.py": "from .implementation import shared\n",
+            "first/implementation.py": "def shared():\n    pass\n",
+            "second/__init__.py": "from .implementation import shared\n",
+            "second/implementation.py": "def shared():\n    pass\n",
+            "main.py": (
+                "from first import *\n"
+                "from second import *\n"
+                "shared()\n"
+            ),
+        },
+    )
+
+    wildcard_imports = [
+        relationship
+        for relationship in _relationships(results, "main.py", "IMPORTS")
+        if relationship.attributes["imported_symbol"] == "*"
+    ]
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="shared"
+    )
+
+    assert len(wildcard_imports) == 2
+    assert all(
+        relationship.target_entity_id is None
+        and relationship.resolution_status == "unresolved"
+        for relationship in wildcard_imports
+    )
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+
+
+def test_malformed_module_and_package_layout_is_not_guessed(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "pkg.py": "def target():\n    pass\n",
+            "pkg/child.py": "def target():\n    pass\n",
+            "main.py": "from pkg.child import target\ntarget()\n",
+        },
+    )
+
+    imported = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="target"
+    )
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="target"
+    )
+
+    assert imported.target_entity_id is None
+    assert imported.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
 
 
 def test_missing_imported_symbol_and_call_remain_unresolved(tmp_path: Path) -> None:
