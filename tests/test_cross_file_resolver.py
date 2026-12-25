@@ -604,6 +604,68 @@ def test_external_missing_wildcard_and_dynamic_imports_remain_unresolved(
     assert all(relationship.resolution_status == "unresolved" for relationship in calls)
 
 
+def test_competing_wildcard_reexports_remain_unresolved(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "first/__init__.py": "from .implementation import shared\n",
+            "first/implementation.py": "def shared():\n    pass\n",
+            "second/__init__.py": "from .implementation import shared\n",
+            "second/implementation.py": "def shared():\n    pass\n",
+            "main.py": (
+                "from first import *\n"
+                "from second import *\n"
+                "shared()\n"
+            ),
+        },
+    )
+
+    wildcard_imports = [
+        relationship
+        for relationship in _relationships(results, "main.py", "IMPORTS")
+        if relationship.attributes["imported_symbol"] == "*"
+    ]
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="shared"
+    )
+
+    assert len(wildcard_imports) == 2
+    assert all(
+        relationship.target_entity_id is None
+        and relationship.resolution_status == "unresolved"
+        for relationship in wildcard_imports
+    )
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+
+
+def test_malformed_module_and_package_layout_is_not_guessed(
+    tmp_path: Path,
+) -> None:
+    results = _resolve(
+        tmp_path,
+        {
+            "pkg.py": "def target():\n    pass\n",
+            "pkg/child.py": "def target():\n    pass\n",
+            "main.py": "from pkg.child import target\ntarget()\n",
+        },
+    )
+
+    imported = _relationship_for(
+        results, "main.py", "IMPORTS", imported_symbol="target"
+    )
+    call = _relationship_for(
+        results, "main.py", "CALLS", callable_name="target"
+    )
+
+    assert imported.target_entity_id is None
+    assert imported.resolution_status == "unresolved"
+    assert call.target_entity_id is None
+    assert call.resolution_status == "unresolved"
+
+
 def test_missing_imported_symbol_and_call_remain_unresolved(tmp_path: Path) -> None:
     results = _resolve(
         tmp_path,

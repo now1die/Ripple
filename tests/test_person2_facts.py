@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -39,6 +40,44 @@ def _git(root: Path, *arguments: str) -> None:
         ("git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t.t", *arguments),
         check=True,
         capture_output=True,
+    )
+
+
+def _write_test_run_metadata(
+    repo: Path,
+    output_dir: Path,
+    *,
+    junit_path: Path | None = None,
+    coverage_path: Path | None = None,
+    tested_commit_sha: str | None = None,
+) -> None:
+    commit_hash = subprocess.run(
+        ("git", "-C", str(repo), "rev-parse", "HEAD"),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    metadata = {
+        "run_id": "external-run",
+        "commit_hash": commit_hash,
+        "tested_commit_sha": tested_commit_sha or commit_hash,
+        "checkout_commit_sha": tested_commit_sha or commit_hash,
+        "pytest_exit_code": 0,
+        "coverage_exit_code": 0,
+        "junit_sha256": (
+            hashlib.sha256(junit_path.read_bytes()).hexdigest()
+            if junit_path is not None
+            else None
+        ),
+        "coverage_sha256": (
+            hashlib.sha256(coverage_path.read_bytes()).hexdigest()
+            if coverage_path is not None
+            else None
+        ),
+    }
+    (output_dir / "test-run.json").write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
     )
 
 
@@ -150,6 +189,12 @@ def test_junit_results_and_per_test_coverage(repo, tmp_path):
         json.dumps({"files": {"shop/auth.py": {"contexts": {"4": ["tests/test_auth.py::test_authenticate|run"]}}}}),
         encoding="utf-8",
     )
+    _write_test_run_metadata(
+        repo,
+        tmp_path,
+        junit_path=junit,
+        coverage_path=coverage,
+    )
     snapshot, report = build_facts(repo, "shop", junit, coverage)
     assert report["unmatched_results"] == 0
     outcomes = {e.source_uid.rsplit("::", 1)[1]: e.properties["outcome"] for e in snapshot.edges if e.type == "OBSERVED_IN"}
@@ -158,6 +203,37 @@ def test_junit_results_and_per_test_coverage(repo, tmp_path):
     edge = _edge(snapshot, "TESTS", test_uid, _uid(snapshot, "shop.auth.authenticate"))
     assert edge.properties["strength"] == "coverage"
     assert edge.properties["evidence_uids"]
+
+
+@pytest.mark.parametrize("report_kind", ["junit", "coverage"])
+def test_external_reports_without_run_identity_are_rejected(
+    repo: Path, tmp_path: Path, report_kind: str
+) -> None:
+    report = tmp_path / ("junit.xml" if report_kind == "junit" else "coverage.json")
+    report.write_text(
+        "<testsuite />" if report_kind == "junit" else '{"files": {}}',
+        encoding="utf-8",
+    )
+    arguments = (
+        {"junit_path": report}
+        if report_kind == "junit"
+        else {"coverage_path": report}
+    )
+
+    with pytest.raises(ValueError, match="test-run.json"):
+        build_facts(repo, "shop", **arguments)
+
+
+def test_external_report_changed_after_run_metadata_is_rejected(
+    repo: Path, tmp_path: Path
+) -> None:
+    junit = tmp_path / "junit.xml"
+    junit.write_text("<testsuite />", encoding="utf-8")
+    _write_test_run_metadata(repo, tmp_path, junit_path=junit)
+    junit.write_text("<testsuite><testcase name='stale'/></testsuite>", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="does not match its test-run.json"):
+        build_facts(repo, "shop", junit_path=junit)
 
 
 def test_test_runner_uses_committed_checkout_and_records_exit_code(
@@ -194,6 +270,8 @@ def test_test_runner_uses_committed_checkout_and_records_exit_code(
     assert metadata["coverage_exit_code"] == 0
     assert metadata["tested_commit_sha"] == commit_hash
     assert metadata["checkout_commit_sha"] == commit_hash
+    assert metadata["junit_sha256"] == hashlib.sha256(junit.read_bytes()).hexdigest()
+    assert metadata["coverage_sha256"] == hashlib.sha256(coverage.read_bytes()).hexdigest()
     assert metadata["environment"]["pytest_version"]
     assert metadata["environment"]["coverage_version"]
     assert metadata["run_id"]
@@ -382,15 +460,11 @@ def test_test_results_from_another_commit_are_rejected(
 ) -> None:
     junit = tmp_path / "junit.xml"
     junit.write_text("<testsuite/>", encoding="utf-8")
-    (tmp_path / "test-run.json").write_text(
-        json.dumps(
-            {
-                "run_id": "some-run",
-                "commit_hash": "0" * 40,
-                "pytest_exit_code": 0,
-            }
-        ),
-        encoding="utf-8",
+    _write_test_run_metadata(
+        repo,
+        tmp_path,
+        junit_path=junit,
+        tested_commit_sha="0" * 40,
     )
 
     with pytest.raises(ValueError, match="different commit"):
@@ -405,6 +479,7 @@ def test_malformed_coverage_contexts_have_a_clear_error(
         json.dumps({"files": {"shop/auth.py": {"contexts": []}}}),
         encoding="utf-8",
     )
+    _write_test_run_metadata(repo, tmp_path, coverage_path=coverage)
 
     with pytest.raises(ValueError, match="invalid test contexts"):
         build_facts(repo, "shop", coverage_path=coverage)

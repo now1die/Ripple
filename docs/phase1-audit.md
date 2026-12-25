@@ -17,7 +17,7 @@ commit and source contents are consistent even when the working tree is dirty.
 | Medium | `ingestion.pipeline.FileAnalysis` records language detection while only Python is parsed. The original graph file node did not indicate parser support, so consumers could confuse detected JavaScript/Java/etc. with parser coverage. | Export a Python and a JavaScript file; assert Python is supported/attempted and JavaScript is detected but not parsed. | Fixed in `code.json` with separate `detection` and `parser` fields; covered by `test_build_documents_preserves_code_and_collection_contract`. |
 | Medium | `knowledge_graph.normalization.build_snapshot` previously dropped relationship IDs and source columns when aggregating graph edges, preventing exact mapping back to code relationships and columns. | Normalize repeated calls to one target and verify each relationship ID and its serialized line/column/hash record survives. | Fixed. The graph now includes `relationship_ids`, `source_locations`, and entity columns; the code artifact also retains full source ranges. |
 | Medium | There was no end-to-end validation that code, contributor evidence, and graph output shared a commit or conformed to a published schema. Person 2's facts file was graph-specific rather than a standalone shared contract. | Build all three artifacts from one committed fixture and validate each against Draft 2020-12 schemas. | Fixed with `extraction.phase1_export`, the schemas under `docs/contract/schemas/`, and `test_phase1_export.py`. |
-| Low | Person 2's Git history reader originally used line-split filenames, which cannot preserve paths containing newlines and may misassociate `MODIFIES` edges. | Commit a tracked filename containing a newline and verify its path survives history collection. | Fixed by reading changed paths as NUL-delimited Git output. This unusual-path regression is not yet a dedicated test. |
+| Low | Person 2's Git history reader originally used line-split filenames, which cannot preserve paths containing newlines and may misassociate `MODIFIES` edges. | Commit a tracked filename containing a newline and verify its path survives history collection. | Fixed by reading changed paths as NUL-delimited Git output. `test_history_preserves_newline_in_tracked_path` covers this on platforms that permit newline-containing filenames; it is skipped on Windows. |
 | Low | Neo4j integration tests in `tests/test_graph_store.py` are skipped unless `NEO4J_TEST_URI` points to a live server. Installing the driver alone does not prove Cypher execution or transaction semantics. | Run the graph-store suite against the project's supported Neo4j version and verify validity intervals, collection-aware closure, and rollback. | Not verified: no Neo4j server was available. |
 | Low | `knowledge_graph.schema.NODE_LABELS` has no `Package` label. The current Person 2 dependency extractor emits module-to-module or module-to-external-module edges, so package-level graph nodes have no grounded producer. | If a package dependency collector is added, fixture a package-level import and assert the emitted node/edge contract before adding the label. | Deferred intentionally; no package facts are currently produced. |
 
@@ -38,9 +38,10 @@ commit and source contents are consistent even when the working tree is dirty.
   come from the same committed tree. The working tree does not affect the
   pipeline snapshot.
 - Existing tests cover same-file and cross-file inheritance, aliases, relative
-  imports, package imports, ambiguity, and non-class targets. Wildcard imports
-  with competing re-exports and malformed-but-recoverable package layouts
-  remain useful resolver edge cases for future targeted tests.
+  imports, package imports, ambiguity, and non-class targets. New regression
+  tests verify that competing wildcard re-exports and a module/package path
+  collision remain unresolved rather than being guessed. Namespace packages
+  without `__init__.py` are not resolved.
 
 ## Verification state
 
@@ -48,7 +49,8 @@ The artifact contract is implemented with `docs/contract/schemas/` and shares
 schema version `1.2` and a generation timestamp across all three artifacts. Use
 `python -m extraction.phase1_export <repository> --out-dir output` to generate
 and validate the artifacts. The test-run option additionally executes tests
-from a detached checkout of the recorded commit.
+from a detached checkout of the recorded commit. Supplied JUnit and coverage
+reports require sidecar commit identities and matching report hashes.
 
 The complete suite and `git diff --check` are run after implementation. A live
 Neo4j service was not available, so graph-store integration remains an explicit

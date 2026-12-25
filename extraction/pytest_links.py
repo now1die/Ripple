@@ -176,6 +176,14 @@ def run_tests_with_coverage(
                 "duration_seconds": duration_seconds,
                 "pytest_exit_code": pytest_result.returncode,
                 "coverage_exit_code": coverage_result.returncode,
+                "junit_sha256": (
+                    _sha256_file(junit) if junit.is_file() else None
+                ),
+                "coverage_sha256": (
+                    _sha256_file(coverage_json)
+                    if coverage_json.is_file()
+                    else None
+                ),
                 "pytest_command": pytest_command,
                 "coverage_command": coverage_command,
                 "environment": {
@@ -314,6 +322,14 @@ def _normalize_cov_path(path: str, root: Path) -> str:
         except ValueError:
             return path
     return path.removeprefix("./")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _coverage_evidence(
@@ -458,22 +474,25 @@ def _overall(outcomes: list[str]) -> str:
     return "skipped" if set(outcomes) == {"skipped"} else "passed"
 
 
-def _read_run_metadata(junit_path: Path, snapshot: GraphSnapshot) -> dict | None:
-    metadata_path = junit_path.with_name("test-run.json")
+def _read_run_metadata(
+    report_path: Path,
+    snapshot: GraphSnapshot,
+    report_hash_field: Literal["junit_sha256", "coverage_sha256"],
+) -> dict:
+    metadata_path = report_path.with_name("test-run.json")
     if not metadata_path.exists():
-        return None
+        raise ValueError(
+            f"Test report {report_path} requires matching test-run.json metadata "
+            "to verify its source snapshot."
+        )
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if not isinstance(metadata, dict):
         raise ValueError(f"Test run metadata {metadata_path} must be a JSON object.")
-    if metadata.get("commit_hash") != snapshot.commit_hash:
-        raise ValueError(
-            "Test results were collected for a different commit than "
-            "the analyzed snapshot."
-        )
-    for key in ("tested_commit_sha", "checkout_commit_sha"):
-        if key in metadata and metadata[key] != snapshot.commit_hash:
+    for key in ("commit_hash", "tested_commit_sha", "checkout_commit_sha"):
+        if metadata.get(key) != snapshot.commit_hash:
             raise ValueError(
-                f"Test run metadata {metadata_path} has a different {key}."
+                "Test results were collected for a different commit than "
+                f"the analyzed snapshot ({key})."
             )
     for key in ("pytest_exit_code", "coverage_exit_code"):
         value = metadata.get(key)
@@ -485,6 +504,21 @@ def _read_run_metadata(junit_path: Path, snapshot: GraphSnapshot) -> dict | None
     if not isinstance(run_id, str) or not run_id:
         raise ValueError(
             f"Test run metadata {metadata_path} has no valid run_id."
+        )
+
+    report_hash = metadata.get(report_hash_field)
+    if report_path.is_file():
+        if not isinstance(report_hash, str) or _sha256_file(report_path) != report_hash:
+            raise ValueError(
+                f"Test report {report_path} does not match its test-run.json metadata."
+            )
+    elif (
+        report_hash is not None
+        or report_hash_field != "coverage_sha256"
+        or metadata.get("coverage_exit_code") in {None, 0}
+    ):
+        raise ValueError(
+            f"Test report {report_path} is missing despite its test-run.json metadata."
         )
     return metadata
 
@@ -500,11 +534,27 @@ def build_test_facts(
     repository = snapshot.repository
     index = _Index(analysis)
     root = root or Path(analysis.repository_path)
-    run_metadata = (
-        _read_run_metadata(junit_path, snapshot)
-        if junit_path is not None
-        else None
-    )
+    run_metadata = None
+    if junit_path is not None:
+        run_metadata = _read_run_metadata(
+            junit_path,
+            snapshot,
+            "junit_sha256",
+        )
+    if coverage_path is not None:
+        coverage_metadata = _read_run_metadata(
+            coverage_path,
+            snapshot,
+            "coverage_sha256",
+        )
+        if (
+            run_metadata is not None
+            and run_metadata["run_id"] != coverage_metadata["run_id"]
+        ):
+            raise ValueError(
+                "JUnit and coverage reports belong to different test runs."
+            )
+        run_metadata = run_metadata or coverage_metadata
     nodes: dict[str, GraphNode] = {}
     edges: dict[str, GraphEdge] = {}
     test_uid: dict[str, str] = {}
@@ -608,7 +658,7 @@ def build_test_facts(
             if not isinstance(started_at, str):
                 raise ValueError("Test run metadata has an invalid started_at.")
         else:
-            report_hash = hashlib.sha256(junit_path.read_bytes()).hexdigest()[:16]
+            report_hash = _sha256_file(junit_path)[:16]
             run_id = f"report-{report_hash}"
             exit_code = None
             process_status = "not_recorded"

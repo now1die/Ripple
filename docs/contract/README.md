@@ -44,8 +44,11 @@ Git tree object ID; no commit or ref is created in the source repository.
 
 For committed snapshots, `--run-tests` runs tests from a temporary detached
 checkout of the analyzed commit. Alternatively, pass existing reports with
-`--junit` and `--coverage`; a run sidecar, when present, must identify the same
-commit. Test-result and coverage reports are currently rejected for isolated
+`--junit` and `--coverage` with adjacent `test-run.json` sidecars. Each sidecar
+must identify the analyzed, tested, and checked-out commit and include the
+SHA-256 hash of its report. If reports use separate directories, their sidecars
+must identify the same run. Reports without matching sidecar metadata are
+rejected. Test-result and coverage reports are currently rejected for isolated
 worktree snapshots because they need snapshot-specific run metadata.
 
 ## Identity and locations
@@ -120,11 +123,7 @@ facts against the base commit.
 
 ## Contributor decisions still needed
 
-1. Person 2 should confirm whether externally supplied JUnit/coverage reports
-   can include an authoritative commit hash. Without it, the exporter can only
-   associate them with the current analysis when a matching `test-run.json`
-   sidecar exists.
-2. Person 3 should confirm whether future GitHub API integration will replace
+1. Person 3 should confirm whether future GitHub API integration will replace
    `IssueReference` nodes with verified `Issue`/`PullRequest` nodes and `FIXES`
    edges, or preserve both as separate provenance.
 The current contract does not define package-level graph facts, so no `Package`
