@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://evomind.dev/schemas/phase1-graph-1.2.json",
+  "title": "EvoMind Phase 1 graph snapshot",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "repository_path",
+    "commit_hash",
+    "generated_at",
+    "snapshot_id",
+    "snapshot_kind",
+    "base_commit_hash",
+    "collection_statuses",
+    "nodes",
+    "edges"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.2"
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repository_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "commit_hash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshot_id": {
+      "type": "string",
+      "pattern": "^(?:commit|tree):(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshot_kind": {
+      "enum": ["committed", "isolated_worktree"]
+    },
+    "base_commit_hash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "collection_statuses": {
+      "$ref": "#/$defs/collectionStatuses"
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/node"
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "status": {
+      "enum": [
+        "complete",
+        "partial",
+        "failed",
+        "not_collected"
+      ]
+    },
+    "collectionStatuses": {
+      "type": "object",
+      "required": [
+        "code",
+        "dependencies",
+        "tests",
+        "test_results",
+        "coverage",
+        "history",
+        "evidence"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/status"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/status"
+        },
+        "tests": {
+          "$ref": "#/$defs/status"
+        },
+        "test_results": {
+          "$ref": "#/$defs/status"
+        },
+        "coverage": {
+          "$ref": "#/$defs/status"
+        },
+        "history": {
+          "$ref": "#/$defs/status"
+        },
+        "evidence": {
+          "$ref": "#/$defs/status"
+        }
+      },
+      "additionalProperties": false
+    },
+    "propertyValue": {
+      "oneOf": [
+        {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": [
+              "string",
+              "integer"
+            ]
+          }
+        }
+      ]
+    },
+    "properties": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/propertyValue"
+      }
+    },
+    "node": {
+      "type": "object",
+      "required": [
+        "uid",
+        "label",
+        "properties"
+      ],
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label": {
+          "enum": [
+            "Commit",
+            "CIRun",
+            "Issue",
+            "PullRequest",
+            "IssueReference",
+            "Evidence",
+            "File",
+            "Module",
+            "Class",
+            "Function",
+            "Method",
+            "ExternalModule",
+            "Test",
+            "CandidateClaim"
+          ]
+        },
+        "properties": {
+          "$ref": "#/$defs/properties"
+        }
+      },
+      "additionalProperties": false
+    },
+    "edge": {
+      "type": "object",
+      "required": [
+        "uid",
+        "type",
+        "source_uid",
+        "target_uid",
+        "properties"
+      ],
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "enum": [
+            "MODIFIES",
+            "FIXES",
+            "REFERENCES",
+            "OBSERVED_IN",
+            "CONTAINS",
+            "DEFINES",
+            "IMPORTS",
+            "CALLS",
+            "INHERITS",
+            "DEPENDS_ON",
+            "TESTS",
+            "SUPPORTED_BY",
+            "ABOUT"
+          ]
+        },
+        "source_uid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_uid": {
+          "type": "string",
+          "minLength": 1
+        },
+        "properties": {
+          "$ref": "#/$defs/properties"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

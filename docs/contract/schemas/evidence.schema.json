@@ -1,0 +1,287 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://evomind.dev/schemas/phase1-evidence-1.2.json",
+  "title": "EvoMind Phase 1 test, dependency, history and evidence data",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "repository_path",
+    "commit_hash",
+    "generated_at",
+    "snapshot_id",
+    "snapshot_kind",
+    "base_commit_hash",
+    "snapshot_provenance",
+    "collection_statuses",
+    "tests",
+    "test_results",
+    "coverage",
+    "dependencies",
+    "history",
+    "evidence"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.2"
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repository_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "commit_hash": {
+      "$ref": "#/$defs/commitHash"
+    },
+    "snapshot_id": {
+      "$ref": "#/$defs/snapshotId"
+    },
+    "snapshot_kind": {
+      "enum": ["committed", "isolated_worktree"]
+    },
+    "base_commit_hash": {
+      "$ref": "#/$defs/commitHash"
+    },
+    "snapshot_provenance": {
+      "$ref": "#/$defs/snapshotProvenance"
+    },
+    "collection_statuses": {
+      "$ref": "#/$defs/collectionStatuses"
+    },
+    "tests": {
+      "type": "object",
+      "required": [
+        "status",
+        "items",
+        "links"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "items": {
+          "$ref": "#/$defs/items"
+        },
+        "links": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    },
+    "test_results": {
+      "type": "object",
+      "required": [
+        "status",
+        "runs",
+        "observations"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "runs": {
+          "$ref": "#/$defs/items"
+        },
+        "observations": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "status",
+        "evidence",
+        "test_links"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "evidence": {
+          "$ref": "#/$defs/items"
+        },
+        "test_links": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    },
+    "dependencies": {
+      "type": "object",
+      "required": [
+        "status",
+        "edges"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "edges": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    },
+    "history": {
+      "type": "object",
+      "required": [
+        "status",
+        "commits",
+        "references",
+        "edges"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "commits": {
+          "$ref": "#/$defs/items"
+        },
+        "references": {
+          "$ref": "#/$defs/items"
+        },
+        "edges": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": [
+        "status",
+        "items"
+      ],
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "items": {
+          "$ref": "#/$defs/items"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "commitHash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshotId": {
+      "type": "string",
+      "pattern": "^(?:commit|tree):(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshotProvenance": {
+      "type": "object",
+      "required": [
+        "base_ref",
+        "included_paths",
+        "blob_manifest",
+        "excluded_paths",
+        "deleted_paths"
+      ],
+      "properties": {
+        "base_ref": {
+          "type": ["string", "null"]
+        },
+        "included_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "blob_manifest": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "mode", "blob_hash"],
+            "properties": {
+              "path": {"type": "string"},
+              "mode": {"enum": ["100644", "100755", "120000"]},
+              "blob_hash": {
+                "type": "string",
+                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "excluded_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "deleted_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "partial",
+        "failed",
+        "not_collected"
+      ]
+    },
+    "collectionStatuses": {
+      "type": "object",
+      "required": [
+        "code",
+        "dependencies",
+        "tests",
+        "test_results",
+        "coverage",
+        "history",
+        "evidence"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/status"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/status"
+        },
+        "tests": {
+          "$ref": "#/$defs/status"
+        },
+        "test_results": {
+          "$ref": "#/$defs/status"
+        },
+        "coverage": {
+          "$ref": "#/$defs/status"
+        },
+        "history": {
+          "$ref": "#/$defs/status"
+        },
+        "evidence": {
+          "$ref": "#/$defs/status"
+        }
+      },
+      "additionalProperties": false
+    },
+    "items": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

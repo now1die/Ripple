@@ -1,3 +1,5 @@
 tree-sitter
 tree-sitter-python
 pytest
+pytest-cov>=5,<8
+jsonschema>=4.21,<5

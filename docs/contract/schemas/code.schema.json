@@ -1,0 +1,543 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://evomind.dev/schemas/phase1-code-1.2.json",
+  "title": "EvoMind Phase 1 code analysis",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "repository",
+    "repository_path",
+    "commit_hash",
+    "generated_at",
+    "snapshot_id",
+    "snapshot_kind",
+    "base_commit_hash",
+    "snapshot_provenance",
+    "collection_statuses",
+    "files"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.2"
+    },
+    "repository": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repository_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "commit_hash": {
+      "$ref": "#/$defs/commitHash"
+    },
+    "snapshot_id": {
+      "$ref": "#/$defs/snapshotId"
+    },
+    "snapshot_kind": {
+      "enum": ["committed", "isolated_worktree"]
+    },
+    "base_commit_hash": {
+      "$ref": "#/$defs/commitHash"
+    },
+    "snapshot_provenance": {
+      "$ref": "#/$defs/snapshotProvenance"
+    },
+    "collection_statuses": {
+      "$ref": "#/$defs/collectionStatuses"
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/file"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "commitHash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshotId": {
+      "type": "string",
+      "pattern": "^(?:commit|tree):(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+    },
+    "snapshotProvenance": {
+      "type": "object",
+      "required": [
+        "base_ref",
+        "included_paths",
+        "blob_manifest",
+        "excluded_paths",
+        "deleted_paths"
+      ],
+      "properties": {
+        "base_ref": {
+          "type": ["string", "null"]
+        },
+        "included_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "blob_manifest": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "mode", "blob_hash"],
+            "properties": {
+              "path": {"type": "string"},
+              "mode": {"enum": ["100644", "100755", "120000"]},
+              "blob_hash": {
+                "type": "string",
+                "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "excluded_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "deleted_paths": {
+          "type": "array",
+          "items": {"type": "string"}
+        }
+      },
+      "additionalProperties": false
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "partial",
+        "failed",
+        "not_collected"
+      ]
+    },
+    "collectionStatuses": {
+      "type": "object",
+      "required": [
+        "code",
+        "dependencies",
+        "tests",
+        "test_results",
+        "coverage",
+        "history",
+        "evidence"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/status"
+        },
+        "dependencies": {
+          "$ref": "#/$defs/status"
+        },
+        "tests": {
+          "$ref": "#/$defs/status"
+        },
+        "test_results": {
+          "$ref": "#/$defs/status"
+        },
+        "coverage": {
+          "$ref": "#/$defs/status"
+        },
+        "history": {
+          "$ref": "#/$defs/status"
+        },
+        "evidence": {
+          "$ref": "#/$defs/status"
+        }
+      },
+      "additionalProperties": false
+    },
+    "base64": {
+      "type": "string",
+      "contentEncoding": "base64"
+    },
+    "position": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "parseError": {
+      "type": "object",
+      "required": [
+        "error_type",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "source_range",
+        "source_range_encoding"
+      ],
+      "properties": {
+        "error_type": {
+          "enum": [
+            "ERROR",
+            "MISSING"
+          ]
+        },
+        "start_line": {
+          "$ref": "#/$defs/position"
+        },
+        "start_column": {
+          "$ref": "#/$defs/position"
+        },
+        "end_line": {
+          "$ref": "#/$defs/position"
+        },
+        "end_column": {
+          "$ref": "#/$defs/position"
+        },
+        "source_range": {
+          "$ref": "#/$defs/base64"
+        },
+        "source_range_encoding": {
+          "const": "base64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "parseStatus": {
+      "type": "object",
+      "required": [
+        "language",
+        "success",
+        "has_error",
+        "errors"
+      ],
+      "properties": {
+        "language": {
+          "type": "string"
+        },
+        "success": {
+          "type": "boolean"
+        },
+        "has_error": {
+          "type": "boolean"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/parseError"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "entity": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "name",
+        "qualified_name",
+        "file_path",
+        "start_line",
+        "end_line",
+        "start_column",
+        "end_column",
+        "attributes",
+        "source_range",
+        "source_range_encoding"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "enum": [
+            "module",
+            "class",
+            "function",
+            "method"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "qualified_name": {
+          "type": "string"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "start_line": {
+          "$ref": "#/$defs/position"
+        },
+        "end_line": {
+          "$ref": "#/$defs/position"
+        },
+        "start_column": {
+          "$ref": "#/$defs/position"
+        },
+        "end_column": {
+          "$ref": "#/$defs/position"
+        },
+        "attributes": {
+          "type": "object"
+        },
+        "source_range": {
+          "$ref": "#/$defs/base64"
+        },
+        "source_range_encoding": {
+          "const": "base64"
+        }
+      },
+      "additionalProperties": false
+    },
+    "relationship": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "source_entity_id",
+        "target_entity_id",
+        "file_path",
+        "start_line",
+        "end_line",
+        "start_column",
+        "end_column",
+        "attributes",
+        "resolution_status",
+        "source_range",
+        "source_range_encoding"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "enum": [
+            "CONTAINS",
+            "IMPORTS",
+            "CALLS",
+            "INHERITS"
+          ]
+        },
+        "source_entity_id": {
+          "type": "string"
+        },
+        "target_entity_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "start_line": {
+          "$ref": "#/$defs/position"
+        },
+        "end_line": {
+          "$ref": "#/$defs/position"
+        },
+        "start_column": {
+          "$ref": "#/$defs/position"
+        },
+        "end_column": {
+          "$ref": "#/$defs/position"
+        },
+        "attributes": {
+          "type": "object"
+        },
+        "resolution_status": {
+          "enum": [
+            "resolved",
+            "unresolved",
+            "ambiguous"
+          ]
+        },
+        "source_range": {
+          "$ref": "#/$defs/base64"
+        },
+        "source_range_encoding": {
+          "const": "base64"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "resolution_status": {
+                "const": "resolved"
+              }
+            },
+            "required": [
+              "resolution_status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "target_entity_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "target_entity_id": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "extraction": {
+      "type": "object",
+      "required": [
+        "entities",
+        "relationships",
+        "parse_status"
+      ],
+      "properties": {
+        "entities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/entity"
+          }
+        },
+        "relationships": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relationship"
+          }
+        },
+        "parse_status": {
+          "$ref": "#/$defs/parseStatus"
+        }
+      },
+      "additionalProperties": false
+    },
+    "file": {
+      "type": "object",
+      "required": [
+        "path",
+        "detection",
+        "parser"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "detection": {
+          "type": "object",
+          "required": [
+            "language",
+            "category",
+            "format"
+          ],
+          "properties": {
+            "language": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "category": {
+              "enum": [
+                "source",
+                "data",
+                "markup",
+                "documentation",
+                "config",
+                "binary",
+                "unknown",
+                "ambiguous"
+              ]
+            },
+            "format": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "parser": {
+          "type": "object",
+          "required": [
+            "supported",
+            "attempted",
+            "name",
+            "result"
+          ],
+          "properties": {
+            "supported": {
+              "type": "boolean"
+            },
+            "attempted": {
+              "type": "boolean"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "result": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/extraction"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "attempted": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "attempted"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "supported": {
+                    "const": true
+                  },
+                  "name": {
+                    "const": "tree-sitter-python"
+                  },
+                  "result": {
+                    "$ref": "#/$defs/extraction"
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "result": {
+                    "type": "null"
+                  },
+                  "name": {
+                    "type": "null"
+                  }
+                }
+              }
+            }
+          ],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
