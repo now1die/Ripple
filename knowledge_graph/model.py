@@ -15,6 +15,8 @@ from knowledge_graph.schema import (
     NODE_LABELS,
     RESERVED_PROPERTIES,
     SCHEMA_VERSION,
+    default_edge_collection,
+    default_node_collection,
 )
 
 # Neo4j properties can only hold primitives and lists of primitives.
@@ -80,6 +82,50 @@ def _combine_properties(
     return combined
 
 
+def fact_collections(fact: GraphNode | GraphEdge) -> frozenset[str]:
+    """Return every collection a fact depends on."""
+    names = set(fact.properties.get("collections") or [])
+    collection = fact.properties.get("collection")
+    if isinstance(collection, str):
+        names.add(collection)
+    if not names:
+        names.add(
+            default_node_collection(fact.label)
+            if isinstance(fact, GraphNode)
+            else default_edge_collection(fact.type, fact.source_uid)
+        )
+    return frozenset(names)
+
+
+def uncollected_facts(
+    facts: Iterable[GraphNode | GraphEdge],
+    collection_statuses: Mapping[str, CollectionStatus],
+) -> list[tuple[str, list[str]]]:
+    """Return facts that cannot be stored, and the collections that prevent it.
+
+    A fact is only stored if all its collections are complete or partial.
+    """
+    blocked = []
+    for fact in facts:
+        names = sorted(
+            name
+            for name in fact_collections(fact)
+            if collection_statuses.get(name) not in {"complete", "partial"}
+        )
+        if names:
+            blocked.append((fact.uid, names))
+    return blocked
+
+
+def _merge_incomplete_files(
+    first: Mapping[str, Iterable[str]], second: Mapping[str, Iterable[str]]
+) -> dict[str, list[str]]:
+    return {
+        name: sorted({*first.get(name, ()), *second.get(name, ())})
+        for name in sorted({*first, *second})
+    }
+
+
 @dataclass(frozen=True)
 class GraphSnapshot:
     """Everything known about one repository at one immutable source snapshot.
@@ -88,6 +134,10 @@ class GraphSnapshot:
     references to missing nodes, so a stored snapshot is always consistent.
     Edges may also start at the repository, or start or end at the snapshot's
     own commit, because the store creates those two nodes.
+
+    ``incomplete_files`` lists, for a ``partial`` collection, the only files it
+    could not fully read. Facts about other files can then still be closed. A
+    partial collection without a list may be missing anything.
     """
 
     repository: str
@@ -101,6 +151,7 @@ class GraphSnapshot:
     snapshot_id: str | None = None
     snapshot_kind: SnapshotKind = "committed"
     base_commit_hash: str | None = None
+    incomplete_files: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.snapshot_id is None:
@@ -136,6 +187,20 @@ class GraphSnapshot:
             if status not in COLLECTION_STATUSES:
                 raise ValueError(
                     f"Unsupported status {status!r} for collection {name!r}."
+                )
+
+        for name, paths in self.incomplete_files.items():
+            if self.collection_statuses.get(name) != "partial":
+                raise ValueError(
+                    f"Collection {name!r} lists incomplete files but is not partial."
+                )
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or any(not isinstance(path, str) or not path for path in paths)
+            ):
+                raise ValueError(
+                    f"Incomplete files of {name!r} must be a non-empty list of paths."
                 )
 
         labels: dict[str, str] = {}
@@ -199,6 +264,7 @@ class GraphSnapshot:
         nodes: Iterable[GraphNode] = (),
         edges: Iterable[GraphEdge] = (),
         collection_statuses: Mapping[str, CollectionStatus] | None = None,
+        incomplete_files: Mapping[str, Iterable[str]] | None = None,
     ) -> GraphSnapshot:
         """Return a snapshot with extra facts, such as tests and evidence.
 
@@ -253,10 +319,18 @@ class GraphSnapshot:
             nodes=tuple(merged_nodes.values()),
             edges=tuple(merged_edges.values()),
             collection_statuses=statuses,
+            incomplete_files=_merge_incomplete_files(
+                self.incomplete_files, incomplete_files or {}
+            ),
         )
 
     def with_facts_from_dict(self, data: Mapping[str, object]) -> GraphSnapshot:
-        """Add facts exported by another extractor in the ``to_dict`` format."""
+        """Add facts exported by another extractor in the ``to_dict`` format.
+
+        ``collection_statuses`` is required, and must mark the collections of
+        all supplied facts as complete or partial. Other facts could not be
+        stored, so they are rejected instead of being lost.
+        """
         try:
             if self.snapshot_kind == "isolated_worktree" and not {
                 "snapshot_id",
@@ -299,11 +373,30 @@ class GraphSnapshot:
                 for item in data.get("edges", [])
             ]
             collection_statuses = data.get("collection_statuses")
-            if collection_statuses is not None and not isinstance(
-                collection_statuses, Mapping
-            ):
+            if collection_statuses is None:
+                raise ValueError(
+                    "Facts are missing collection_statuses, which must say which "
+                    "collections are complete or partial."
+                )
+            if not isinstance(collection_statuses, Mapping):
                 raise ValueError("Facts have invalid collection statuses.")
-            return self.with_facts(nodes, edges, collection_statuses)
+            incomplete_files = data.get("incomplete_files") or {}
+            if not isinstance(incomplete_files, Mapping):
+                raise ValueError("Facts have invalid incomplete files.")
+            combined = self.with_facts(
+                nodes, edges, collection_statuses, incomplete_files
+            )
+            blocked = uncollected_facts(
+                [*nodes, *edges], combined.collection_statuses
+            )
+            if blocked:
+                uid, names = blocked[0]
+                raise ValueError(
+                    f"{len(blocked)} supplied facts belong to collections that are "
+                    f"not marked complete or partial, such as {uid!r} "
+                    f"({', '.join(names)})."
+                )
+            return combined
         except KeyError as error:
             raise ValueError(f"Facts are missing the field {error}.") from error
         except (AttributeError, TypeError) as error:
@@ -319,6 +412,7 @@ class GraphSnapshot:
             "snapshot_kind": self.snapshot_kind,
             "base_commit_hash": self.base_commit_hash,
             "collection_statuses": dict(sorted(self.collection_statuses.items())),
+            "incomplete_files": dict(sorted(self.incomplete_files.items())),
             "nodes": [
                 {"uid": node.uid, "label": node.label, "properties": node.properties}
                 for node in self.nodes

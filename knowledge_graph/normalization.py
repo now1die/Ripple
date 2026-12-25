@@ -151,6 +151,8 @@ def build_snapshot(
                 "language": file.detection.language,
                 "category": file.detection.category,
                 "format": file.detection.format,
+                "origin": file.origin.origin,
+                "origin_reason": file.origin.reason,
                 "has_syntax_error": (
                     extraction.parse_status.has_error if extraction else None
                 ),
@@ -247,6 +249,7 @@ def build_snapshot(
         )
         edge_lines[("ABOUT", uid, source_uid)] = []
 
+    incomplete_files = sorted(_text(path) for path in analysis.incomplete_files)
     return GraphSnapshot(
         repository=repository,
         commit_hash=analysis.commit_hash,
@@ -275,7 +278,7 @@ def build_snapshot(
             for (edge_type, source_uid, target_uid), lines in edge_lines.items()
         ),
         collection_statuses={
-            "code": "complete",
+            "code": "partial" if incomplete_files else "complete",
             "dependencies": "not_collected",
             "tests": "not_collected",
             "test_results": "not_collected",
@@ -286,4 +289,5 @@ def build_snapshot(
         snapshot_id=analysis.snapshot_id or f"commit:{analysis.commit_hash}",
         snapshot_kind=analysis.snapshot_kind,
         base_commit_hash=analysis.base_commit_hash or analysis.commit_hash,
+        incomplete_files={"code": incomplete_files} if incomplete_files else {},
     )

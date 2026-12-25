@@ -283,6 +283,16 @@ def test_cli_adds_facts_from_json(tmp_path: Path) -> None:
         ({"nodes": [{"uid": "demo|x"}]}, "missing the field 'label'"),
         ({"nodes": ["x"]}, "invalid structure"),
         ({"nodes": [{"uid": 1, "label": "Test"}]}, "invalid structure"),
+        ({"collection_statuses": None}, "missing collection_statuses"),
+        ({"collection_statuses": []}, "invalid collection statuses"),
+        ({"collection_statuses": {"tests": "done"}}, "Unsupported status 'done'"),
+        ({"collection_statuses": {"test": "complete"}}, "Unknown collections"),
+        (
+            {"nodes": [{"uid": "demo|t", "label": "Test"}]},
+            r"not marked complete or partial, such as 'demo\|t' \(tests\)",
+        ),
+        ({"incomplete_files": {"tests": ["a.py"]}}, "is not partial"),
+        ({"incomplete_files": ["a.py"]}, "invalid incomplete files"),
     ],
 )
 def test_rejects_unusable_json_facts(change: dict[str, object], message: str) -> None:
@@ -290,6 +300,25 @@ def test_rejects_unusable_json_facts(change: dict[str, object], message: str) ->
 
     with pytest.raises(ValueError, match=message):
         empty.with_facts_from_dict({**empty.to_dict(), **change})
+
+
+@pytest.mark.parametrize("status", ["complete", "partial"])
+def test_accepts_empty_and_partial_facts(status: str) -> None:
+    empty = GraphSnapshot("demo", "0" * 40, (), ())
+    facts = {**empty.to_dict(), "collection_statuses": {"tests": status}}
+
+    assert empty.with_facts_from_dict(facts).nodes == ()
+    facts["nodes"] = [{"uid": "demo|t", "label": "Test"}]
+    combined = empty.with_facts_from_dict(facts)
+    assert [node.uid for node in combined.nodes] == ["demo|t"]
+    assert combined.collection_statuses["tests"] == status
+
+
+def test_syntax_error_makes_only_that_file_incomplete(tmp_path: Path) -> None:
+    snapshot = _snapshot(tmp_path / "r", {"a.py": "def f(:\n", "b.py": "x = 1\n"})
+
+    assert snapshot.collection_statuses["code"] == "partial"
+    assert snapshot.incomplete_files == {"code": ["a.py"]}
 
 
 def test_cli_writes_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

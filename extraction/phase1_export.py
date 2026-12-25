@@ -30,7 +30,7 @@ from ingestion.worktree_snapshot import (
 )
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
-CONTRACT_VERSION = "1.3"
+CONTRACT_VERSION = "1.4"
 _SCHEMA_DIRECTORY = Path(__file__).parents[1] / "docs" / "contract" / "schemas"
 
 
@@ -96,6 +96,7 @@ def build_documents(
         "base_commit_hash": snapshot.base_commit_hash,
         "snapshot_provenance": snapshot_provenance,
         "collection_statuses": dict(snapshot.collection_statuses),
+        "incomplete_files": dict(snapshot.incomplete_files),
     }
 
     files: list[dict[str, object]] = []
@@ -112,6 +113,10 @@ def build_documents(
                     "language": file.detection.language,
                     "category": file.detection.category,
                     "format": file.detection.format,
+                },
+                "origin": {
+                    "kind": file.origin.origin,
+                    "reason": file.origin.reason,
                 },
                 "parser": {
                     "supported": supported,
@@ -277,6 +282,7 @@ def _graph_snapshot(document: dict[str, object]) -> GraphSnapshot:
         snapshot_id=document["snapshot_id"],
         snapshot_kind=document["snapshot_kind"],
         base_commit_hash=document["base_commit_hash"],
+        incomplete_files=document["incomplete_files"],
     )
 
 
@@ -305,13 +311,15 @@ def validate_documents(documents: dict[str, dict[str, object]]) -> None:
             tuple(sorted(documents[name].get("collection_statuses", {}).items()))
             if isinstance(documents[name].get("collection_statuses"), dict)
             else None,
+            json.dumps(documents[name].get("incomplete_files"), sort_keys=True),
         )
         for name in ("code", "evidence", "graph")
     }
     if len(identities) != 1:
         raise ValueError(
             "code.json, evidence.json, and graph.json must share schema version, "
-            "repository, commit, generation timestamp, and collection statuses."
+            "repository, commit, generation timestamp, collection statuses, and "
+            "incomplete files."
         )
     redaction_configurations = set()
     for name in ("code", "evidence", "graph"):
@@ -350,7 +358,8 @@ def validate_documents(documents: dict[str, dict[str, object]]) -> None:
             location = ".".join(str(part) for part in first.absolute_path) or "<root>"
             raise ValueError(
                 f"{name}.json does not match {schema_path.name} at "
-                f"{location}: {first.message}"
+                # The library's message quotes the value, which could be a secret.
+                f"{location}: it fails the {first.validator!r} rule"
             )
 
 
