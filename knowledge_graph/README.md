@@ -98,6 +98,8 @@ accepted in worktree mode without matching snapshot-specific run metadata.
   `failed`, or `not_collected` for code, dependencies, tests, test results,
   coverage, history, and evidence. Missing facts are closed only for collections
   marked `complete`; incomplete or uncollected data cannot erase prior facts.
+  The exception is an edge whose source or target closes: it closes too, unless it
+  is an event such as `MODIFIES`.
 
 ## Validity
 
