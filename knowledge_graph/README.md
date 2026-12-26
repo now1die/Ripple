@@ -92,12 +92,18 @@ accepted in worktree mode without matching snapshot-specific run metadata.
   source relationship IDs, and serialized source locations with columns and a
   hash of each source range. An edge can cite Evidence nodes in `evidence_uids`.
 - **Source text is not stored**, because it can contain secrets. Entities have a
-  `source_hash` instead. `code.json` is the source-evidence artifact and contains
-  base64-encoded Tree-sitter ranges; treat it as source code when sharing it.
+  `source_hash` instead. `code.json` does contain source code, in base64, which
+  anyone can decode. Known secret formats are redacted, but not every secret is
+  recognized, so treat it as private source code.
 - **Collections are explicit.** Each snapshot records `complete`, `partial`,
   `failed`, or `not_collected` for code, dependencies, tests, test results,
-  coverage, history, and evidence. Missing facts are closed only for collections
-  marked `complete`; incomplete or uncollected data cannot erase prior facts.
+  coverage, history, and evidence. Incomplete or uncollected data cannot erase
+  prior facts.
+- **Syntax errors are not deletions.** `incomplete_files` lists the files that a
+  `partial` collection could not fully read. Facts that involve them stay open,
+  and facts about other files can still be closed.
+- **Test links state their evidence.** `TESTS` edges have a `strength`, and
+  `exercised` is `false` if the test only imports or names the code.
 
 ## Validity
 
@@ -107,8 +113,17 @@ exclusive. A function added in commit 0, removed in 1 and restored in 2 has
 `valid_from: [0, 2]` and `valid_to: [1]`. Nothing is deleted.
 
 Events (`Commit`, `CIRun`, `IssueReference`, `Evidence`, `MODIFIES`, `FIXES`,
-`REFERENCES`, `OBSERVED_IN`) stay valid once stored. Other facts end only when
-their owning collection is complete and a later snapshot does not contain them.
+`REFERENCES`, `OBSERVED_IN`) stay valid once stored. Other facts end when a later
+snapshot does not contain them and all their collections show that they are gone:
+
+- A `complete` collection shows it for every fact.
+- A `partial` collection shows it for facts that involve none of its
+  `incomplete_files`. Without that list, it shows nothing.
+- An edge also ends when its source or target ends.
+
+While a file is broken, a link that was really removed from it stays open until the
+file parses again. The same goes for links in other files that gained an unresolved
+reference of that kind, because the broken file may be the reason.
 
 Other properties, including lines and hashes, only describe the latest commit in
 which the fact was present, numbered in `last_seen`.
@@ -144,11 +159,17 @@ RETURN a.qualified_name, b.qualified_name
 
 Export a JSON file in the format below and pass it with `--facts file.json`, or
 call `snapshot.with_facts(nodes, edges, {"tests": "complete"})` from Python.
-Only mark a collection complete when its collector finished successfully.
+Only mark a collection complete when its collector finished successfully. If it
+could not read some files, mark it `partial` and list them, for example
+`"incomplete_files": {"tests": ["tests/test_a.py"]}`.
+
+The file is checked before anything is written. It is rejected if
+`collection_statuses` is missing, or if a fact belongs to a collection that is not
+`complete` or `partial`.
 
 ```json
 {
-  "schema_version": "1.3",
+  "schema_version": "1.4",
   "repository": "my-project",
   "commit_hash": "<full hash>",
   "snapshot_id": "commit:<full hash>",
@@ -158,7 +179,7 @@ Only mark a collection complete when its collector finished successfully.
     "code": "not_collected", "dependencies": "not_collected",
     "tests": "complete", "test_results": "not_collected",
     "coverage": "not_collected", "history": "not_collected",
-    "evidence": "not_collected"
+    "evidence": "complete"
   },
   "nodes": [
     {"uid": "my-project|test:tests/test_a.py::test_f", "label": "Test",
@@ -188,9 +209,20 @@ Only mark a collection complete when its collector finished successfully.
 
 ```sh
 python -m pytest tests/test_graph_normalization.py
-NEO4J_TEST_URI=bolt://localhost:7687 NEO4J_TEST_PASSWORD=... \
-  python -m pytest tests/test_graph_store.py
+
+# With Neo4j, using a throwaway server and password
+docker run --rm -d --name evomind-test-neo4j -p 127.0.0.1:7688:7687 \
+  -e NEO4J_AUTH=neo4j/throwaway-password neo4j:5.26.35-community
+EVOMIND_REQUIRE_NEO4J=1 NEO4J_TEST_URI=bolt://localhost:7688 \
+  NEO4J_TEST_PASSWORD=throwaway-password \
+  python -m pytest tests/test_graph_store.py tests/test_graph_store_incomplete_files.py
+docker stop evomind-test-neo4j
 ```
 
-The Neo4j tests are skipped if `NEO4J_TEST_URI` is not set. They add the graph's
-constraints and only delete the test data they create.
+Wait for the server to start before running the tests. Without `NEO4J_TEST_URI` they
+are skipped; with `EVOMIND_REQUIRE_NEO4J=1` that is an error instead, as in CI. They
+add the graph's constraints and only delete the test data they create, but use a
+separate server rather than one that holds project data.
+
+The `neo4j` job in `.github/workflows/ci.yml` runs the same tests on every pull
+request.

@@ -7,6 +7,12 @@ Evidence for a TESTS edge, from weakest to strongest:
   coverage  the test really executed lines of the entity (per-test coverage)
 One edge is stored per (test, entity) pair and keeps its strongest evidence.
 
+Only the last two say that the test uses the entity, so only they set
+``exercised``. A call seen in the source may still not run, for example in a
+skipped test; only coverage shows execution. A name or import is just a hint. An
+import at the top of a file is linked to every test in that file. Calls made by
+fixtures, or on objects whose class is not known, are not linked to the test.
+
 Lines from Person 1 are zero-based; coverage.py lines are one-based.
 """
 
@@ -31,11 +37,13 @@ from typing import Literal, TypedDict
 
 from extraction.ast_extractor import CodeEntity
 from extraction.evidence_collector import make_evidence
+from extraction.secret_redaction import redact_text
 from knowledge_graph.entity_ids import node_uid
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
 EXTRACTOR = "pytest-links"
 _RANK = {"name": 1, "import": 2, "call": 3, "coverage": 4}
+_EXERCISING_KINDS = {"call", "coverage"}
 _TARGET_TYPES = {"function", "method", "class"}
 
 
@@ -204,12 +212,12 @@ def run_tests_with_coverage(
             "pytest did not write a report; are the target repository's "
             "dependencies installed? "
             f"Exit code: {pytest_result.returncode}. "
-            f"{pytest_result.stderr.strip()}"
+            f"{redact_text(pytest_result.stderr.strip())}"
         )
     if coverage_result.returncode == 0 and not coverage_json.exists():
         raise RuntimeError(
             "coverage exited successfully without writing its JSON report. "
-            f"stderr: {coverage_result.stderr.strip()}"
+            f"stderr: {redact_text(coverage_result.stderr.strip())}"
         )
     return junit, coverage_json
 
@@ -618,6 +626,12 @@ def build_test_facts(
         properties = {
             "strength": strongest,
             "evidence_kinds": sorted(kinds, key=_RANK.__getitem__),
+            "exercised": strongest in _EXERCISING_KINDS,
+            # Where each kind was seen. Covered lines are in the target's file, and
+            # the others in the test's file. All are zero-based.
+            "import_lines": sorted(kinds.get("import", ())),
+            "call_lines": sorted(kinds.get("call", ())),
+            "covered_lines": sorted(line - 1 for line in kinds.get("coverage", ())),
             "file_path": index.entities[test_id].file_path,
             "lines": sorted(kinds.get("call") or [index.entities[test_id].start_line]),
             "extractors": [EXTRACTOR] + (["coverage"] if "coverage" in kinds else []),

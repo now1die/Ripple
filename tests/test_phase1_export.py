@@ -154,9 +154,9 @@ def test_build_documents_preserves_code_and_collection_contract(
         reference["properties"]["verified"] is False
         for reference in evidence["history"]["references"]
     )
-    assert documents["graph"]["schema_version"] == "1.3"
-    assert documents["code"]["schema_version"] == "1.3"
-    assert documents["evidence"]["schema_version"] == "1.3"
+    assert documents["graph"]["schema_version"] == "1.4"
+    assert documents["code"]["schema_version"] == "1.4"
+    assert documents["evidence"]["schema_version"] == "1.4"
     assert documents["code"]["snapshot_id"] == f"commit:{commit_hash}"
     assert documents["evidence"]["snapshot_id"] == f"commit:{commit_hash}"
     assert documents["graph"]["snapshot_id"] == f"commit:{commit_hash}"
@@ -303,9 +303,9 @@ def test_worktree_export_uses_one_isolated_tree_without_changing_source(
     assert snapshot_id.startswith("tree:")
     assert kind == "isolated_worktree"
     assert commit_hash == base_commit == base_hash
-    assert documents["code"]["schema_version"] == "1.3"
-    assert documents["evidence"]["schema_version"] == "1.3"
-    assert documents["graph"]["schema_version"] == "1.3"
+    assert documents["code"]["schema_version"] == "1.4"
+    assert documents["evidence"]["schema_version"] == "1.4"
+    assert documents["graph"]["schema_version"] == "1.4"
     assert len({document["generated_at"] for document in documents.values()}) == 1
 
     code = documents["code"]
@@ -548,11 +548,11 @@ def test_artifacts_redact_synthetic_secrets_and_preserve_source_identifiers(
     assert "ordinary_identifier" in artifact_text
     assert all(
         document["source_redaction"]["enabled"] is True
-        and document["source_redaction"]["ruleset"] == "evomind-secret-v1"
+        and document["source_redaction"]["ruleset"] == "evomind-secret-v2"
         and document["source_redaction"]["redacted_occurrences"] > 0
         for document in documents.values()
     )
-    assert all(document["schema_version"] == "1.3" for document in documents.values())
+    assert all(document["schema_version"] == "1.4" for document in documents.values())
 
 
 def test_secret_redaction_can_be_disabled_or_extended_explicitly() -> None:

@@ -93,6 +93,31 @@ def _importable_module_name(
     return ".".join(module_parts) or None
 
 
+def _src_layout_import_name(file_path: str, python_files: set[str]) -> str | None:
+    """Return the name of a module below a ``src`` directory, as installed.
+
+    ``src`` may be nested, as in ``packages/shop/src/shop/cart.py``. A ``src``
+    directory with an ``__init__.py`` is a package itself, not a layout.
+    """
+    path = PurePosixPath(file_path)
+    parts = path.parts
+    if path.suffix.casefold() != ".py" or "src" not in parts[:-1]:
+        return None
+    position = parts.index("src")
+    source_root = PurePosixPath(*parts[: position + 1])
+    if (source_root / "__init__.py").as_posix() in python_files:
+        return None
+    module_parts = list(parts[position + 1 : -1])
+    for end in range(1, len(module_parts) + 1):
+        if not _valid_package_directory(
+            source_root.joinpath(*module_parts[:end]), python_files
+        ):
+            return None
+    if path.name.casefold() != "__init__.py":
+        module_parts.append(path.stem)
+    return ".".join(module_parts) or None
+
+
 def _source_package_roots(
     python_files: set[str],
 ) -> dict[str, tuple[set[str], set[str]]]:
@@ -152,6 +177,8 @@ class _ModuleIndex:
         self.scope_entities: dict[str, CodeEntity] = {}
         self.definitions_by_parent: dict[tuple[str, str], list[CodeEntity]] = defaultdict(list)
         self.scope_symbols: dict[str, dict[str, symtable.Symbol] | None] = {}
+        # Import statements at the top level of each module.
+        self.module_imports: dict[str, list[Relationship]] = defaultdict(list)
 
         for module, result, file_path in module_inputs:
             symbols: dict[str, list[CodeEntity]] = defaultdict(list)
@@ -168,6 +195,13 @@ class _ModuleIndex:
                     ):
                         symbols[entity.name].append(entity)
 
+            for relationship in result.relationships:
+                if (
+                    relationship.type == "IMPORTS"
+                    and relationship.source_entity_id == module.id
+                ):
+                    self.module_imports[module.id].append(relationship)
+
             self.scope_entities[module.id] = module
             import_name = _importable_module_name(file_path, python_files)
             import_names = tuple(
@@ -176,6 +210,9 @@ class _ModuleIndex:
                     for name in (
                         import_name,
                         *self._source_root_import_names(
+                            file_path, python_files, source_package_roots
+                        ),
+                        self._src_import_name(
                             file_path, python_files, source_package_roots
                         ),
                     )
@@ -198,6 +235,22 @@ class _ModuleIndex:
             for import_name in record.import_names:
                 self.by_import_name[import_name].append(record)
                 self.by_qualified_name[import_name].append(record)
+
+    @staticmethod
+    def _src_import_name(
+        file_path: str,
+        python_files: set[str],
+        source_package_roots: dict[str, tuple[set[str], set[str]]],
+    ) -> str | None:
+        name = _src_layout_import_name(file_path, python_files)
+        # Packages split over several top-level directories have their own rules.
+        if (
+            name is not None
+            and PurePosixPath(file_path).parts[0] == "src"
+            and name.split(".")[0] in source_package_roots
+        ):
+            return None
+        return name
 
     @staticmethod
     def _source_root_import_names(
@@ -342,9 +395,87 @@ def _resolved_import_module(
     return ".".join((*package_prefix, *module_parts)) or None
 
 
+def _local_import_name(relationship: Relationship) -> str | None:
+    """Return the name an import statement binds in its own scope."""
+    attributes = relationship.attributes
+    alias = attributes.get("alias")
+    if isinstance(alias, str):
+        return alias
+    name = attributes.get("imported_symbol") or attributes.get("imported_module")
+    return name.split(".")[0] if isinstance(name, str) else None
+
+
+def _reexported_symbol(
+    module: _ModuleRecord,
+    symbol_name: str,
+    index: _ModuleIndex,
+    visited: frozenset[tuple[str, str]],
+) -> tuple[CodeEntity | None, ResolutionStatus] | None:
+    """Follow a name that ``module`` imports at its top level.
+
+    Returns None if the module does not import that name. The name stays
+    unresolved if it may be rebound: by an assignment, by a later wildcard
+    import, or because the module cannot be compiled.
+    """
+    imports = index.module_imports.get(module.entity.id, [])
+    matching = [
+        relationship
+        for relationship in imports
+        if relationship.attributes.get("imported_symbol") != "*"
+        and _local_import_name(relationship) == symbol_name
+    ]
+    if not matching:
+        return None
+    key = (module.entity.id, symbol_name)
+    if key in visited:
+        # "from . import a" in a package, or a cycle: only a submodule can match.
+        return None
+    if module.entity.id not in index.scope_symbols:
+        index.scope_symbols[module.entity.id] = _scope_symbol_table(module.entity)
+    symbols = index.scope_symbols[module.entity.id]
+    symbol = symbols.get(symbol_name) if symbols is not None else None
+    first_line = min(relationship.start_line for relationship in matching)
+    if (
+        symbol is None
+        or symbol.is_assigned()
+        or any(
+            relationship.attributes.get("imported_symbol") == "*"
+            and relationship.start_line >= first_line
+            for relationship in imports
+        )
+    ):
+        return None, "unresolved"
+
+    targets: dict[str, CodeEntity] = {}
+    unresolved = False
+    for relationship in matching:
+        if (
+            relationship.attributes.get("imported_symbol") is None
+            and relationship.attributes.get("alias") is None
+            and "." in str(relationship.attributes.get("imported_module"))
+        ):
+            # "import a.b" binds "a", not the module that it names.
+            return None, "unresolved"
+        target, _, status = _resolve_import_target(
+            relationship, index, visited | {key}
+        )
+        if status == "ambiguous":
+            return None, "ambiguous"
+        if target is None:
+            unresolved = True
+        else:
+            targets[target.id] = target
+    if len(targets) > 1 or (targets and unresolved):
+        return None, "ambiguous"
+    if not targets:
+        return None, "unresolved"
+    return next(iter(targets.values())), "resolved"
+
+
 def _resolve_import_target(
     relationship: Relationship,
     index: _ModuleIndex,
+    visited: frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[CodeEntity | None, str | None, ResolutionStatus]:
     attributes = relationship.attributes
     module_name = _resolved_import_module(relationship, index)
@@ -408,6 +539,12 @@ def _resolve_import_target(
             return None, module_name, "ambiguous"
         if symbol_candidates:
             return next(iter(symbol_candidates.values())), module_name, "resolved"
+
+    # An explicit import in the module hides a submodule with the same name.
+    reexported = _reexported_symbol(module, imported_symbol, index, visited)
+    if reexported is not None:
+        target, status = reexported
+        return target, module_name, status
 
     submodule_name = (
         f"{module_name}.{imported_symbol}" if module_name else imported_symbol
@@ -948,6 +1085,10 @@ def _resolve_module_attribute_target(
             return None, True
         target = next(iter(symbol_candidates.values()), None)
         return (target, False)
+    reexported = _reexported_symbol(module, symbol_name, index, frozenset())
+    if reexported is not None:
+        target, status = reexported
+        return target, status == "ambiguous"
     submodule_name = f"{module_name}.{symbol_name}"
     submodule_candidates = {
         record.entity.id

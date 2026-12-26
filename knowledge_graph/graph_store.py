@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from neo4j import Driver, ManagedTransaction
 
 from knowledge_graph.entity_ids import commit_uid
-from knowledge_graph.model import GraphSnapshot
+from knowledge_graph.model import GraphSnapshot, uncollected_facts
 from knowledge_graph.schema import (
     BASE_LABEL,
     CONSTRAINTS,
@@ -43,51 +43,18 @@ def _upsert(variable: str) -> str:
     )
 
 
-def _default_node_collection(label: str) -> str:
-    if label in {"Commit", "Issue", "PullRequest", "IssueReference"}:
-        return "history"
-    if label == "CIRun":
-        return "test_results"
-    if label == "Evidence":
-        return "evidence"
-    if label == "Test":
-        return "tests"
-    return "code"
+def _unresolved_key(claim_type: str, file_path: str) -> str:
+    return f"{claim_type}|{file_path}"
 
 
-def _default_edge_collection(edge_type: str, source_uid: str) -> str:
-    if edge_type == "DEPENDS_ON":
-        return "dependencies"
-    if edge_type == "TESTS":
-        return "tests"
-    if edge_type == "OBSERVED_IN":
-        return "test_results"
-    if edge_type in {"MODIFIES", "FIXES", "REFERENCES"}:
-        return "history"
-    if edge_type == "SUPPORTED_BY":
-        return "evidence"
-    if edge_type == "ABOUT" and source_uid.partition("|")[2].startswith("commit:"):
-        return "history"
-    return "code"
-
-
-def _can_upsert(
-    properties: dict[str, object],
-    fallback_collection: str,
-    collection_statuses: dict[str, str],
-) -> bool:
-    collections = properties.get("collections")
-    names = set(collections) if isinstance(collections, list) else set()
-    collection = properties.get("collection")
-    if isinstance(collection, str):
-        names.add(collection)
-    if not names:
-        names.add(fallback_collection)
-    return all(
-        isinstance(name, str)
-        and collection_statuses.get(name) in {"complete", "partial"}
-        for name in names
-    )
+# Unresolved references that can explain why an edge of each type disappeared.
+_EXPLAINING_CLAIMS = {
+    "CALLS": ("CALLS",),
+    "IMPORTS": ("IMPORTS",),
+    "INHERITS": ("INHERITS",),
+    "DEPENDS_ON": ("IMPORTS",),
+    "TESTS": ("CALLS", "IMPORTS"),
+}
 
 
 class GraphStore:
@@ -114,8 +81,9 @@ class GraphStore:
     ) -> StoredCommit:
         """Store a snapshot as the repository's current state.
 
-        Facts missing from the snapshot are closed, not deleted, except that
-        event facts such as commits and CI runs stay valid. The write is
+        Facts missing from the snapshot are closed, not deleted, if the snapshot
+        shows that they are gone: see ``_close_missing``. Event facts such as
+        commits and CI runs stay valid. The write is
         one transaction, so a failure leaves the graph unchanged. It is refused
         if another writer has moved the repository on from ``expected_latest``.
         Writing the latest commit again updates it in place.
@@ -124,6 +92,15 @@ class GraphStore:
             raise GraphStoreError(
                 "Isolated worktree snapshots cannot be stored as committed "
                 "repository history."
+            )
+        blocked = uncollected_facts(
+            [*snapshot.nodes, *snapshot.edges], snapshot.collection_statuses
+        )
+        if blocked:
+            uid, names = blocked[0]
+            raise GraphStoreError(
+                f"{len(blocked)} facts cannot be stored because their collections "
+                f"are not complete or partial, such as {uid!r} ({', '.join(names)})."
             )
         with self._driver.session(database=self._database) as session:
             return session.execute_write(self._write, snapshot, expected_latest)
@@ -177,6 +154,9 @@ class GraphStore:
                 for name, status in sorted(snapshot.collection_statuses.items())
                 if status == "complete"
             ],
+            "incomplete_files": {
+                name: list(paths) for name, paths in snapshot.incomplete_files.items()
+            },
         }
         # The commit may already exist as part of an earlier snapshot's history.
         transaction.run(
@@ -186,11 +166,15 @@ class GraphStore:
             "SET c:Commit, c.repository = $repository, c.commit_hash = $commit_hash, "
             "c.sequence = $sequence, c.last_seen = $sequence, "
             "c.schema_version = $schema_version, c.last_write = $write_id, "
-            "c.collection_statuses = $collection_statuses "
+            "c.collection_statuses = $collection_statuses, "
+            "c.incomplete_files = $incomplete_file_names "
             "MERGE (r)-[:HAS_COMMIT]->(c)",
             parameters,
             commit_uid=commit_uid(snapshot.repository, snapshot.commit_hash),
             commit_hash=snapshot.commit_hash,
+            incomplete_file_names=sorted(
+                {path for paths in snapshot.incomplete_files.values() for path in paths}
+            ),
         ).consume()
         cls._write_nodes(transaction, snapshot, parameters)
         cls._write_edges(transaction, snapshot, parameters)
@@ -205,11 +189,7 @@ class GraphStore:
     ) -> None:
         rows: dict[str, list[dict[str, object]]] = defaultdict(list)
         for node in snapshot.nodes:
-            if not _can_upsert(
-                node.properties,
-                _default_node_collection(node.label),
-                snapshot.collection_statuses,
-            ):
+            if uncollected_facts([node], snapshot.collection_statuses):
                 continue
             rows[node.label].append({"uid": node.uid, "properties": node.properties})
         # Labels cannot be query parameters. The snapshot has validated them.
@@ -230,11 +210,7 @@ class GraphStore:
     ) -> None:
         rows: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
         for edge in snapshot.edges:
-            if not _can_upsert(
-                edge.properties,
-                _default_edge_collection(edge.type, edge.source_uid),
-                snapshot.collection_statuses,
-            ):
+            if uncollected_facts([edge], snapshot.collection_statuses):
                 continue
             source_label = (
                 "Repository"
@@ -266,10 +242,67 @@ class GraphStore:
                     )
 
     @staticmethod
-    def _close_missing(
+    def _unresolved_since(
         transaction: ManagedTransaction, parameters: dict[str, object]
+    ) -> dict[str, int]:
+        """Return when each file last gained an unresolved reference, by type."""
+        records = transaction.run(
+            f"MATCH (c:{BASE_LABEL}:CandidateClaim {{repository: $repository}}) "
+            "WHERE size(c.valid_from) > size(c.valid_to) "
+            "RETURN c.claim_type AS type, c.file_path AS path, "
+            "max(c.valid_from[-1]) AS since",
+            parameters,
+        )
+        return {
+            _unresolved_key(record["type"], record["path"]): record["since"]
+            for record in records
+        }
+
+    @classmethod
+    def _close_missing(
+        cls, transaction: ManagedTransaction, parameters: dict[str, object]
     ) -> None:
-        for match, is_event, legacy_collection in (
+        """Close open facts that this write did not contain, if they are gone.
+
+        A collection shows that a fact is gone if it is complete, or if it is
+        partial, lists its incomplete files, and the fact is not about one of
+        them. All collections of the fact must show it.
+
+        Code in an incomplete file can also hide links between other files, such
+        as a call to a name that the file re-exports. The reference is then still
+        there but unresolved, so an edge stays open if its file has gained an
+        unresolved reference of that kind since the edge was last seen.
+        """
+        incomplete_files = parameters.get("incomplete_files") or {}
+        # An edge cannot outlive its endpoints, even if its own collection was not
+        # checked. Nodes are closed first, so their new state is visible here.
+        endpoint_closed = (
+            "any(n IN [a, b] WHERE size(n.valid_from) = size(n.valid_to))"
+        )
+        node_shown_gone = edge_shown_gone = "collection IN $complete_collections"
+        extra: dict[str, object] = {}
+        if incomplete_files:
+            listed = "collection IN keys($incomplete_files) AND "
+            # Nodes without a file, such as external modules, are handled last.
+            node_shown_gone += (
+                f" OR ({listed}f.file_path IS NOT NULL "
+                "AND NOT f.file_path IN $incomplete_files[collection])"
+            )
+            edge_shown_gone += (
+                f" OR ({listed}none(path IN [a.file_path, b.file_path, f.file_path] "
+                "WHERE path IS NOT NULL AND path IN $incomplete_files[collection]) "
+                "AND none(claim IN coalesce($explaining_claims[type(f)], []) WHERE "
+                "coalesce($unresolved_since[claim + '|' + a.file_path], -1) "
+                "> f.last_seen))"
+            )
+            extra = {
+                "explaining_claims": {
+                    edge_type: list(claims)
+                    for edge_type, claims in _EXPLAINING_CLAIMS.items()
+                },
+                "unresolved_since": cls._unresolved_since(transaction, parameters),
+            }
+        for match, is_event, legacy_collection, must_close, shown_gone in (
             (
                 f"MATCH (f:{BASE_LABEL} {{repository: $repository}})",
                 "any(label IN labels(f) WHERE label IN $event_types)",
@@ -279,10 +312,12 @@ class GraphStore:
                 "OR 'PullRequest' IN labels(f) THEN 'history' "
                 "WHEN 'Evidence' IN labels(f) THEN 'evidence' "
                 "ELSE 'code' END",
+                "false",
+                node_shown_gone,
             ),
             # Every edge points at a versioned node of the same repository.
             (
-                f"MATCH (a)-[f]->(:{BASE_LABEL} {{repository: $repository}})",
+                f"MATCH (a)-[f]->(b:{BASE_LABEL} {{repository: $repository}})",
                 "type(f) IN $event_types",
                 "CASE WHEN type(f) = 'DEPENDS_ON' THEN 'dependencies' "
                 "WHEN type(f) = 'TESTS' THEN 'tests' "
@@ -292,17 +327,31 @@ class GraphStore:
                 "WHEN type(f) = 'SUPPORTED_BY' THEN 'evidence' "
                 "WHEN type(f) = 'ABOUT' AND 'Commit' IN labels(a) "
                 "THEN 'history' ELSE 'code' END",
+                endpoint_closed,
+                edge_shown_gone,
             ),
         ):
             transaction.run(
                 f"{match} WHERE f.last_write <> $write_id "
-                "AND all(collection IN CASE "
+                f"AND ({must_close} OR all(collection IN CASE "
                 "WHEN size(coalesce(f.collections, [])) > 0 THEN f.collections "
                 f"ELSE [coalesce(f.collection, {legacy_collection})] END "
-                "WHERE collection IN $complete_collections) "
+                f"WHERE {shown_gone})) "
                 f"AND NOT {is_event} "
                 "AND size(f.valid_from) > size(f.valid_to) "
                 "SET f.valid_to = f.valid_to + $sequence",
                 parameters,
                 event_types=[*EVENT_LABELS, *EVENT_EDGE_TYPES],
+                **extra,
+            ).consume()
+        if "code" in incomplete_files:
+            # An external module is gone once no import of it is left open.
+            transaction.run(
+                f"MATCH (f:{BASE_LABEL}:ExternalModule {{repository: $repository}}) "
+                "WHERE f.last_write <> $write_id "
+                "AND size(f.valid_from) > size(f.valid_to) "
+                "AND NOT EXISTS { MATCH ()-[e]->(f) "
+                "WHERE size(e.valid_from) > size(e.valid_to) } "
+                "SET f.valid_to = f.valid_to + $sequence",
+                parameters,
             ).consume()

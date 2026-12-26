@@ -5,6 +5,7 @@ Each test uses a random repository name and deletes only that repository.
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Iterator
@@ -69,6 +70,15 @@ def name(driver: neo4j.Driver) -> Iterator[str]:
         name=name,
     )
     driver.execute_query("MATCH (n:Repository {uid: $name}) DETACH DELETE n", name=name)
+
+
+ALL_COMPLETE = {
+    name: "complete"
+    for name in (
+        "code", "dependencies", "tests", "test_results", "coverage", "history",
+        "evidence",
+    )
+}
 
 
 def _facts(snapshot: GraphSnapshot) -> FactIds:
@@ -188,7 +198,13 @@ def test_refuses_commits_out_of_history_order(
 def test_refuses_a_stale_write_and_rolls_back(
     store: GraphStore, history: SnapshotHistory, name: str
 ) -> None:
-    first = GraphSnapshot(name, "a" * 40, (GraphNode(f"{name}|x", "Test"),), ())
+    first = GraphSnapshot(
+        name,
+        "a" * 40,
+        (GraphNode(f"{name}|x", "Test"),),
+        (),
+        collection_statuses=ALL_COMPLETE,
+    )
     latest = store.write(first, None)
 
     with pytest.raises(GraphStoreError, match="changed in the graph"):
@@ -197,7 +213,10 @@ def test_refuses_a_stale_write_and_rolls_back(
     unstorable = GraphNode(f"{name}|y", "Test", {"bad": {"nested": 1}})  # type: ignore[dict-item]
     with pytest.raises(neo4j.exceptions.Neo4jError):
         store.write(
-            GraphSnapshot(name, "b" * 40, (unstorable,), ()), latest
+            GraphSnapshot(
+                name, "b" * 40, (unstorable,), (), collection_statuses=ALL_COMPLETE
+            ),
+            latest,
         )
 
     assert store.latest_commit(name) == latest
@@ -251,7 +270,12 @@ def test_queries_describe_the_requested_commit(
     assert claims(first.commit_hash) == ["x"]
     assert claims() == []
 
-    assert queries.provenance(name, "CALLS", caller["uid"], function["uid"]) == {
+    trace = queries.provenance(name, "CALLS", caller["uid"], function["uid"])
+    [relationship_id] = trace.pop("relationship_ids")
+    [location] = map(json.loads, trace.pop("source_locations"))
+    assert location["relationship_id"] == relationship_id
+    assert (location["file_path"], location["start_line"]) == ("b.py", 2)
+    assert trace == {
         "file_path": "b.py",
         "lines": [2],
         "extractors": ["tree-sitter-python"],
@@ -291,12 +315,14 @@ def test_tests_evidence_and_events_are_stored_and_traceable(
                 GraphEdge("MODIFIES", old.uid, file.uid),
                 GraphEdge("FIXES", old.uid, issue.uid),
             ],
+            ALL_COMPLETE,
         ),
         path,
         store,
     )
     # The next snapshot does not repeat any of those facts.
-    store_snapshot(_snapshot(path, {"a.py": "def f(): return 1\n"}, name), path, store)
+    following = _snapshot(path, {"a.py": "def f(): return 1\n"}, name)
+    store_snapshot(following.with_facts([], [], ALL_COMPLETE), path, store)
 
     def related(edge_type: str, uid: str, incoming: bool) -> list[str]:
         nodes = queries.related(name, uid, edge_type, incoming=incoming)
@@ -311,3 +337,41 @@ def test_tests_evidence_and_events_are_stored_and_traceable(
     trace = queries.provenance(name, "TESTS", test.uid, function.uid)
     assert [node["source"] for node in trace["evidence"]] == ["coverage"]
     assert trace["last_seen_commit"] == base.commit_hash
+
+
+def test_links_to_deleted_code_close_even_if_tests_were_not_collected(
+    store: GraphStore, history: SnapshotHistory, queries: GraphQueries, name: str
+) -> None:
+    file = GraphNode(f"{name}|file:a.py", "File", {"collection": "code"})
+    deleted = GraphNode(f"{name}|f", "Function", {"collection": "code"})
+    kept = GraphNode(f"{name}|g", "Function", {"collection": "code"})
+    test = GraphNode(f"{name}|test:t", "Test", {"collection": "tests"})
+    commit = GraphNode(commit_uid(name, "a" * 40), "Commit", {"collection": "history"})
+    to_deleted = GraphEdge("TESTS", test.uid, deleted.uid, {"collection": "tests"})
+    to_kept = GraphEdge("TESTS", test.uid, kept.uid, {"collection": "tests"})
+    modifies = GraphEdge("MODIFIES", commit.uid, file.uid, {"collection": "history"})
+    first = GraphSnapshot(
+        name,
+        "a" * 40,
+        (file, deleted, kept, test, commit),
+        (to_deleted, to_kept, modifies),
+        collection_statuses=ALL_COMPLETE,
+    )
+    second = GraphSnapshot(
+        name,
+        "b" * 40,
+        (kept,),
+        (),
+        collection_statuses={
+            **dict.fromkeys(ALL_COMPLETE, "not_collected"),
+            "code": "complete",
+        },
+    )
+
+    store.write(second, store.write(first, None))
+
+    # The link to the deleted function ends with it. The other link was not
+    # checked, and the commit is an event, so both of those stay valid.
+    assert history.facts_at(name, "a" * 40) == _facts(first)
+    assert history.facts_at(name, "b" * 40).edges == {to_kept.uid, modifies.uid}
+    assert queries.related(name, deleted.uid, "TESTS", incoming=True) == []

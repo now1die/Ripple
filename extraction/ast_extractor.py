@@ -276,9 +276,21 @@ def _parameter_details(parameters_node: Node | None) -> list[dict[str, object]]:
         }:
             name_node = next(iter(node.named_children), None)
 
-        if node.type == "list_splat_pattern":
+        # In "a: int" and "*args: int" the name or splat is the first child.
+        pattern_type = node.type
+        if node.type == "typed_parameter":
+            name_node = next(iter(node.named_children), None)
+            if name_node is not None and name_node.type in {
+                "list_splat_pattern",
+                "dictionary_splat_pattern",
+            }:
+                pattern_type = name_node.type
+                name_node = next(iter(name_node.named_children), None)
+        type_node = node.child_by_field_name("type")
+
+        if pattern_type == "list_splat_pattern":
             kind = "var_positional"
-        elif node.type == "dictionary_splat_pattern":
+        elif pattern_type == "dictionary_splat_pattern":
             kind = "var_keyword"
         else:
             kind = "positional_or_keyword"
@@ -291,6 +303,7 @@ def _parameter_details(parameters_node: Node | None) -> list[dict[str, object]]:
                     else None
                 ),
                 "kind": kind,
+                "type": _node_string(type_node) if type_node is not None else None,
                 "source": _node_string(node),
             }
         )
@@ -423,6 +436,15 @@ def _decorator_details(node: Node) -> list[dict[str, object]]:
     return decorators
 
 
+_PYTEST_MODULES = {"pytest", "pytest_asyncio"}
+
+
+def _canonical_name(name: object, imported_names: dict[str, str]) -> str:
+    """Replace the first part of a dotted name by what it was imported as."""
+    head, dot, rest = str(name).partition(".")
+    return f"{imported_names.get(head, head)}{dot}{rest}"
+
+
 def extract_code_entities(
     parse_result: ParseResult, file_path: str
 ) -> ExtractionResult:
@@ -489,6 +511,8 @@ def extract_code_entities(
     class_records: list[_ClassRecord] = []
     pending_inheritances: list[_PendingInheritance] = []
     pending_calls: list[_PendingCall] = []
+    # Module-level names currently bound to pytest or something in it.
+    pytest_names: dict[str, str] = {}
 
     def add_relationship(
         relationship_type: RelationshipType,
@@ -531,6 +555,11 @@ def extract_code_entities(
         if node.type == "import_statement":
             for imported in node.named_children:
                 imported_name, alias = _import_name(imported)
+                if scope.type == "module":
+                    local_name = alias or imported_name.split(".")[0]
+                    pytest_names.pop(local_name, None)
+                    if imported_name in _PYTEST_MODULES:
+                        pytest_names[local_name] = imported_name
                 add_relationship(
                     "IMPORTS",
                     scope,
@@ -552,6 +581,12 @@ def extract_code_entities(
             if child == module_node:
                 continue
             imported_symbol, alias = _import_name(child)
+            if scope.type == "module":
+                pytest_names.pop(alias or imported_symbol, None)
+                if imported_module in _PYTEST_MODULES and not relative_level:
+                    pytest_names[alias or imported_symbol] = (
+                        f"{imported_module}.{imported_symbol}"
+                    )
             add_relationship(
                 "IMPORTS",
                 scope,
@@ -589,6 +624,8 @@ def extract_code_entities(
                 return
 
             name = _node_string(name_node)
+            if scope.type == "module":
+                pytest_names.pop(name, None)
             qualified_name = f"{scope.qualified_name}.{name}"
             bases = _base_nodes(node)
             base_names = [
@@ -648,6 +685,12 @@ def extract_code_entities(
             qualified_name = f"{scope.qualified_name}.{name}"
             parameters = _parameter_details(node.child_by_field_name("parameters"))
             is_async = any(child.type == "async" for child in node.children)
+            decorator_names = {
+                _canonical_name(decorator["name"], pytest_names)
+                for decorator in decorators or []
+            }
+            if scope.type == "module":
+                pytest_names.pop(name, None)
             function_entity = make_entity(
                 entity_type=entity_type,
                 name=name,
@@ -659,13 +702,11 @@ def extract_code_entities(
                     "parameters": parameters,
                     "is_async": is_async,
                     "decorators": decorators or [],
-                    "is_pytest_fixture": any(
-                        decorator["name"] == "pytest.fixture"
-                        for decorator in decorators or []
+                    "is_pytest_fixture": not decorator_names.isdisjoint(
+                        {"pytest.fixture", "pytest_asyncio.fixture"}
                     ),
-                    "is_parameterized_test": any(
-                        decorator["name"] == "pytest.mark.parametrize"
-                        for decorator in decorators or []
+                    "is_parameterized_test": (
+                        "pytest.mark.parametrize" in decorator_names
                     ),
                 },
             )

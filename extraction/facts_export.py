@@ -18,6 +18,7 @@ from pathlib import Path
 
 from extraction.dependency_extractor import build_dependency_edges
 from extraction.evidence_collector import build_history_facts
+from extraction.secret_redaction import redact_artifacts
 from extraction.pytest_links import build_test_facts, run_tests_with_coverage
 from ingestion.pipeline import (
     RepositoryAnalysisError,
@@ -73,20 +74,34 @@ def build_facts_from_analysis(
     report["depends_on_edges"] = len(dependency_edges)
     report["history_nodes"] = len(history_nodes)
     report["history_edges"] = len(history_edges)
+    # Dependencies and test links come from the parsed code, so a file with syntax
+    # errors leaves the same gap in them.
+    incomplete_files = list(base.incomplete_files.get("code", []))
+    parsed_status = "partial" if incomplete_files else "complete"
     collection_statuses = {
-        "dependencies": "complete",
-        "tests": "complete",
+        "dependencies": parsed_status,
+        "tests": parsed_status,
         "test_results": report["test_results_status"],
         "coverage": report["coverage_status"],
         "history": "complete",
         "evidence": "complete",
     }
     # Raises ValueError if any fact points at a missing node.
-    return base.with_facts(nodes, edges, collection_statuses), {
+    return base.with_facts(
+        nodes,
+        edges,
+        collection_statuses,
+        {name: incomplete_files for name in ("dependencies", "tests") if incomplete_files},
+    ), {
         **report,
         "new_nodes": nodes,
         "new_edges": edges,
     }
+
+
+def _facts_document(snapshot: GraphSnapshot, nodes, edges) -> dict[str, object]:
+    """Return the facts without secrets, for example from commit subjects."""
+    return redact_artifacts({"facts": _facts_dict(snapshot, nodes, edges)})["facts"]
 
 
 def _facts_dict(snapshot: GraphSnapshot, nodes, edges) -> dict[str, object]:
@@ -95,6 +110,7 @@ def _facts_dict(snapshot: GraphSnapshot, nodes, edges) -> dict[str, object]:
         "repository": snapshot.repository,
         "commit_hash": snapshot.commit_hash,
         "collection_statuses": snapshot.collection_statuses,
+        "incomplete_files": snapshot.incomplete_files,
         "nodes": [{"uid": n.uid, "label": n.label, "properties": n.properties} for n in nodes],
         "edges": [
             {
@@ -134,7 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             nodes, edges = report.pop("new_nodes"), report.pop("new_edges")
             arguments.out.parent.mkdir(parents=True, exist_ok=True)
             arguments.out.write_text(
-                json.dumps(_facts_dict(snapshot, nodes, edges), indent=2) + "\n",
+                json.dumps(_facts_document(snapshot, nodes, edges), indent=2) + "\n",
                 encoding="utf-8",
             )
             print(f"Repository: {snapshot.repository}  Commit: {snapshot.commit_hash}")

@@ -9,7 +9,7 @@ from typing import Callable
 
 
 _REDACTION_MARKER = b"[REDACTED]"
-_RULESET = "evomind-secret-v1"
+_RULESET = "evomind-secret-v2"
 _PROTECTED_KEYS = {
     "base_commit_hash",
     "blob_hash",
@@ -59,11 +59,43 @@ class _Rule:
     replacement: Callable[[re.Match[bytes]], bytes] | None = None
 
 
+# Repetitions are bounded, so that no input can make matching slow.
+#
+# The name may end a longer one, such as DB_PASSWORD, but not start one:
+# "password_field" and "secret_name" do not match.
+_NAME_START = rb"(?<![A-Za-z0-9])"
+_NAME_PREFIX = rb"[A-Za-z0-9_-]{0,64}" + _NAME_START
+# The value of these is a credential whatever it looks like.
+_PASSWORD_NAME = rb"(?:password|passwd|pwd|passphrase|passcode|secret)"
+# Other names are common in ordinary code, so their values must look like a key.
+_KEY_NAME = (
+    rb"(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|"
+    rb"auth[_-]?key|auth[_-]?token|refresh[_-]?token|session[_-]?token|"
+    rb"client[_-]?secret|secret[_-]?key|private[_-]?key|encryption[_-]?key|"
+    rb"signing[_-]?key|token|credentials?)"
+)
+# "=", ":", "==", an annotation ("name: str ="), or the end of a dictionary key.
+_SEPARATOR = (
+    rb"(?P<separator>['\"]?\]?[ \t]{0,40}(?:[=!]=|=|:(?:[ \t]{0,8}[\w.\[\], |]{1,80}=)?)[ \t]*\(?)"
+)
+_OPEN_STRING = rb"(?P<prefix>[bBrRuUfF]{0,2})(?P<quote>\"\"\"|'''|\"|')"
+_STRING_BODY = rb"(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])"
+# References such as "${DB_PASSWORD}" or "{password}" name a secret, not hold it.
+_PLACEHOLDER = re.compile(
+    rb"\$\{?\w+(?::?-)?\}?|\{\{?\s*[\w.\[\]]*\s*\}?\}|%\(\w+\)s|%s|<[\w -]+>|\*+"
+)
+
+
 def _credential_assignment(match: re.Match[bytes]) -> bytes:
-    quote = match.group("quote") or b""
+    groups = match.groupdict()
+    value = groups.get("quoted") or groups.get("bare") or b""
+    if _PLACEHOLDER.fullmatch(value) or value == _REDACTION_MARKER:
+        return match.group(0)
+    quote = groups.get("quote") or b""
     return (
         match.group("field")
         + match.group("separator")
+        + (groups.get("prefix") or b"")
         + quote
         + _REDACTION_MARKER
         + quote
@@ -80,15 +112,59 @@ _BUILT_IN_RULES = (
         ),
     ),
     _Rule(
-        "credential-assignment",
+        "password-assignment",
         re.compile(
-            rb"(?i)(?P<field>\b(?:password|passwd|pwd|secret|api[_-]?key|"
-            rb"api[_-]?token|access[_-]?token|auth[_-]?token|"
-            rb"client[_-]?secret|private[_-]?key|"
-            rb"aws[_-]?secret[_-]?access[_-]?key)\b)"
-            rb"(?P<separator>[ \t]*(?:=|:[ \t]*)[ \t]*)"
-            rb"(?:(?P<quote>['\"])(?P<quoted>[^'\"\\\r\n]{8,})(?P=quote)"
-            rb"|(?P<bare>[A-Za-z0-9_+/=-]{16,}))"
+            rb"(?i)(?P<field>" + _NAME_START + _PASSWORD_NAME + rb"\d*)" + _SEPARATOR
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        "key-assignment",
+        re.compile(
+            rb"(?i)(?P<field>" + _NAME_START + _KEY_NAME + rb"\d*)" + _SEPARATOR
+            + _OPEN_STRING + rb"(?P<quoted>(?:(?![\s])" + _STRING_BODY
+            + rb"){8,})(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # An unquoted value, as in .env files. It needs a digit and must not be
+        # followed by more code, so that names and calls are kept.
+        "bare-credential",
+        re.compile(
+            rb"(?i)(?P<field>" + _NAME_START + rb"(?:" + _PASSWORD_NAME + rb"|" + _KEY_NAME
+            + rb")\d*)(?P<separator>[ \t]*[=:][ \t]*)"
+            rb"(?=[A-Za-z_+/-]{0,4096}\d)(?P<bare>[A-Za-z0-9_+/-]{16,4096}={0,2})(?![\w.(\[+/=-])"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The default in os.getenv("DB_PASSWORD", "value").
+        "environment-default",
+        re.compile(
+            rb"(?i)(?P<field>(?:getenv|environ\.get|setdefault)\([ \t]*['\"]"
+            + _NAME_PREFIX + rb"(?:" + _PASSWORD_NAME + rb"|" + _KEY_NAME
+            + rb")\d*['\"])(?P<separator>[ \t]*,[ \t]*)"
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The password in scheme://user:password@host.
+        "url-password",
+        re.compile(
+            rb"(?P<field>\b[A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s:/@'\"]{0,256})(?P<separator>:)"
+            rb"(?P<bare>[^\s/@'\"]{1,1024})(?=@)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # Password=value; in a database connection string.
+        "connection-string-password",
+        re.compile(
+            rb"(?i)(?P<field>\b(?:password|pwd))(?P<separator>=)"
+            rb"(?P<bare>[^;'\"\s()]{1,1024})(?=;)"
         ),
         _credential_assignment,
     ),
@@ -160,9 +236,46 @@ def _redact_bytes(
         if rule.replacement is None:
             value, count = rule.pattern.subn(_REDACTION_MARKER, value)
         else:
-            value, count = rule.pattern.subn(rule.replacement, value)
+            count = 0
+
+            def replace_match(match: re.Match[bytes]) -> bytes:
+                nonlocal count
+                replacement = rule.replacement(match)
+                count += replacement != match.group(0)
+                return replacement
+
+            value = rule.pattern.sub(replace_match, value)
         redacted_count += count
     return value, redacted_count
+
+
+_CREDENTIAL_NAME = re.compile(
+    rb"(?i)" + _NAME_PREFIX + rb"(?:" + _PASSWORD_NAME + rb"|" + _KEY_NAME + rb")\d*"
+)
+_QUOTED = re.compile(_OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)")
+
+
+def redact_text(value: str) -> str:
+    """Return text, such as an error message, without recognized secrets."""
+    redacted, _ = _redact_bytes(
+        value.encode("utf-8", "surrogateescape"), _BUILT_IN_RULES
+    )
+    return redacted.decode("utf-8", "replace")
+
+
+def _redact_named_value(name: object, value: object) -> object:
+    """Redact the string in a keyword argument that is split into name and value."""
+    if (
+        isinstance(name, str)
+        and isinstance(value, str)
+        and _CREDENTIAL_NAME.fullmatch(name.encode("utf-8"))
+        and (match := _QUOTED.fullmatch(value.encode("utf-8")))
+        and not _PLACEHOLDER.fullmatch(match["quoted"])
+        and match["quoted"] != _REDACTION_MARKER
+    ):
+        quote = match["quote"].decode()
+        return f"{match['prefix'].decode()}{quote}{_REDACTION_MARKER.decode()}{quote}"
+    return value
 
 
 def redact_artifacts(
@@ -178,6 +291,13 @@ def redact_artifacts(
         if isinstance(value, dict):
             sanitized: dict[str, object] = {}
             count = 0
+            if rules and value.get("kind") == "keyword":
+                redacted_value = _redact_named_value(
+                    value.get("name"), value.get("value")
+                )
+                if redacted_value != value.get("value"):
+                    value = {**value, "value": redacted_value}
+                    count += 1
             for key, item in value.items():
                 if (
                     key in _PROTECTED_KEYS
