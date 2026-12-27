@@ -117,6 +117,20 @@ def test_tests_are_found_and_linked_by_calls(repo):
     assert set(edge.properties["evidence_kinds"]) >= {"call", "import", "name"}
 
 
+def test_every_test_states_its_language(repo):
+    (repo / "web").mkdir()
+    (repo / "web/cart.test.js").write_text("test('adds an item', () => {});\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "Add a JavaScript test")
+    snapshot, _ = build_facts(repo, "demo")
+    languages = {
+        node.properties["file_path"]: node.properties["language"]
+        for node in snapshot.nodes
+        if node.label == "Test"
+    }
+    assert languages == {"tests/test_auth.py": "python", "web/cart.test.js": "javascript"}
+
+
 def test_dependencies_between_modules_and_external_packages(repo):
     snapshot, _ = build_facts(repo, "shop")
     auth, crypto = _uid(snapshot, "shop.auth"), _uid(snapshot, "shop.crypto")

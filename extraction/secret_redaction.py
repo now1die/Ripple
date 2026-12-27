@@ -9,7 +9,7 @@ from typing import Callable
 
 
 _REDACTION_MARKER = b"[REDACTED]"
-_RULESET = "evomind-secret-v2"
+_RULESET = "evomind-secret-v4"
 _PROTECTED_KEYS = {
     "base_commit_hash",
     "blob_hash",
@@ -59,14 +59,20 @@ class _Rule:
     replacement: Callable[[re.Match[bytes]], bytes] | None = None
 
 
-# Repetitions are bounded, so that no input can make matching slow.
+# Repetitions are bounded, and two that can match the same text never follow each other,
+# so that no input can make matching slow.
 #
 # The name may end a longer one, such as DB_PASSWORD, but not start one:
 # "password_field" and "secret_name" do not match.
 _NAME_START = rb"(?<![A-Za-z0-9])"
 _NAME_PREFIX = rb"[A-Za-z0-9_-]{0,64}" + _NAME_START
 # The value of these is a credential whatever it looks like.
-_PASSWORD_NAME = rb"(?:password|passwd|pwd|passphrase|passcode|secret)"
+# "pass" alone has many other meanings, so it needs a word such as "db" before it.
+_PASSWORD_NAME = (
+    rb"(?:password|passwd|pwd|passphrase|passcode|secret|"
+    rb"(?:db|database|user|admin|root|login|auth|smtp|mail|email|ftp|ssh|mysql|postgres|pg|"
+    rb"redis|mongo|ldap|proxy)_?pass)"
+)
 # Other names are common in ordinary code, so their values must look like a key.
 _KEY_NAME = (
     rb"(?:api[_-]?key|api[_-]?token|access[_-]?key|access[_-]?token|"
@@ -74,12 +80,21 @@ _KEY_NAME = (
     rb"client[_-]?secret|secret[_-]?key|private[_-]?key|encryption[_-]?key|"
     rb"signing[_-]?key|token|credentials?)"
 )
-# "=", ":", "==", an annotation ("name: str ="), or the end of a dictionary key.
+# "=", ":", "==", an annotation ("name: str ="), or the end of a dictionary key. Other
+# languages also have ":=", "=>", "name[] =", "name { get; set; } =", "name{...}", and
+# defaults such as "name ?? value".
 _SEPARATOR = (
-    rb"(?P<separator>['\"]?\]?[ \t]{0,40}(?:[=!]=|=|:(?:[ \t]{0,8}[\w.\[\], |]{1,80}=)?)[ \t]*\(?)"
+    rb"(?P<separator>(?:['\"]?\]?|\[\w{0,20}\])[ \t]{0,40}"
+    rb"(?:[=!]={1,2}|=>|:=|\?\?=?|\|\|=?|\?:|=|\{(?:[ \t]{0,8}[\w; \t]{1,60}\}[ \t]{0,8}=)?|"
+    rb":(?:[ \t]{0,8}[\w.\[\], |&'<>?*:]{1,80}=)?)[ \t]{0,200}"
+    rb"(?:(?:\(|\{|(?:new[ \t]{1,8})?(?:std::)?[sS]tring(?:::from)?\()[ \t]{0,40})?)"
 )
-_OPEN_STRING = rb"(?P<prefix>[bBrRuUfF]{0,2})(?P<quote>\"\"\"|'''|\"|')"
+_OPEN_STRING = (
+    rb"(?P<prefix>(?:u8|[bcr]{1,2}\#{1,3}|[bBrRuUfFcL@$]{0,2}))"
+    rb"(?P<quote>\"\"\"|'''|\"|'|`)"
+)
 _STRING_BODY = rb"(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])"
+_ONE_WORD = rb"(?P<quoted>(?:(?!\s)" + _STRING_BODY + rb")+)(?P=quote)"
 # References such as "${DB_PASSWORD}" or "{password}" name a secret, not hold it.
 _PLACEHOLDER = re.compile(
     rb"\$\{?\w+(?::?-)?\}?|\{\{?\s*[\w.\[\]]*\s*\}?\}|%\(\w+\)s|%s|<[\w -]+>|\*+"
@@ -140,13 +155,105 @@ _BUILT_IN_RULES = (
         _credential_assignment,
     ),
     _Rule(
-        # The default in os.getenv("DB_PASSWORD", "value").
+        # export DB_PASSWORD=value, and the same without "export" on its own line.
+        "shell-password",
+        re.compile(
+            rb"(?m)(?P<field>(?:\b(?:export|readonly|local|declare(?: -\w+)?)[ \t]+|^[ \t]*)"
+            rb"(?:[A-Z0-9_]{0,64}(?<![A-Z0-9]))?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET))"
+            rb"(?P<separator>=)(?P<bare>[^\s'\"`$();,.\[\]{}]{1,1024})(?=[ \t]*(?:$|[;#&]))"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # #define DB_PASSWORD "value"
+        "macro-password",
+        re.compile(
+            rb"(?i)(?P<field>\#[ \t]*define[ \t]+" + _NAME_PREFIX + _PASSWORD_NAME
+            + rb"\d*)(?P<separator>[ \t]+\(?)"
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # <input type="password" value="value">
+        "form-password",
+        re.compile(
+            rb"(?i)(?P<field>\btype=['\"]?password\b[^<>]{0,300}?\bvalue)(?P<separator>=)"
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The default in os.getenv("DB_PASSWORD", "value"), define() in PHP, and
+        # functions that store a value under a name, such as os.Setenv() in Go.
         "environment-default",
         re.compile(
-            rb"(?i)(?P<field>(?:getenv|environ\.get|setdefault)\([ \t]*['\"]"
+            rb"(?i)(?P<field>(?:getenv|environ\.get|setdefault|\bdefine|\bfetch|\benv|getOrDefault|getProperty|"
+            rb"setenv|putenv|set_var|SetEnvironmentVariable|setProperty|\bset|\bput|\badd)"
+            rb"\([ \t]*['\"]"
             + _NAME_PREFIX + rb"(?:" + _PASSWORD_NAME + rb"|" + _KEY_NAME
             + rb")\d*['\"])(?P<separator>[ \t]*,[ \t]*)"
             + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # connection.setPassword("value"), set_db_password("value"), .password("value").
+        # Texts for people, such as prompt.password("Your password:"), have spaces.
+        "password-setter",
+        re.compile(
+            rb"(?i)(?P<field>(?:\b(?:set|with|use)\w{0,64}?|[.>:])" + _PASSWORD_NAME
+            + rb"\d*)(?P<separator>[ \t]{0,8}\([ \t]{0,40})" + _OPEN_STRING + _ONE_WORD
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The third argument of functions that connect to a database.
+        "connection-password",
+        re.compile(
+            rb"(?i)(?P<field>\b(?:PDO|getConnection|mysqli|mysqli?_p?connect))"
+            rb"(?P<separator>\((?:[^,()\n]{0,200},){2}[ \t]{0,40})" + _OPEN_STRING + _ONE_WORD
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # curl -u user:value
+        "curl-password",
+        re.compile(
+            rb"(?P<field>\bcurl\b[^\n|;]{0,300}?[ \t](?:-u|--user)[ =]?['\"]?[^\s:'\"$]{1,100})"
+            rb"(?P<separator>:)(?P<bare>[^\s'\"]{1,1024})"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # mysql -pvalue, sshpass -p value, and --password=value of any program.
+        "password-option",
+        re.compile(
+            rb"(?P<field>\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]{0,300}?[ \t]-p|"
+            rb"\bsshpass[ \t]{1,8}-p|(?<![\w-])--(?:password|passwd|passphrase))"
+            rb"(?P<separator>(?:(?<=sshpass -p)[ \t]?|(?<=[dse])=|(?<=-p)))"
+            rb"(?P<bare>[^\s'\"`;|&)]{1,1024})"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # <meta name="api-key" content="value">
+        "html-credential",
+        re.compile(
+            rb"(?i)(?P<field>\b(?:name|id)=['\"]?" + _NAME_PREFIX + rb"(?:" + _PASSWORD_NAME
+            + rb"|" + _KEY_NAME + rb")\d*['\"]?[ \t][^<>]{0,100}?\b(?:content|value))"
+            rb"(?P<separator>=)" + _OPEN_STRING
+            + rb"(?P<quoted>(?:(?!\s)" + _STRING_BODY + rb"){8,})(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The short names "pass" and "pw", if the value looks like a password.
+        "short-name-password",
+        re.compile(
+            rb"(?i)(?P<field>" + _NAME_START + rb"(?:pass|pw))" + _SEPARATOR + _OPEN_STRING
+            + rb"(?=[^\s'\"`]{0,200}\d)(?P<quoted>(?:(?!\s)" + _STRING_BODY
+            + rb"){8,})(?P=quote)"
         ),
         _credential_assignment,
     ),

@@ -192,3 +192,9 @@ def test_shared_edges_require_every_collection_to_be_writable(
         assert transaction.calls[0][2]["rows"][0]["uid"] == (
             "TESTS|demo|test:one|demo|function:one"
         )
+
+
+def test_schema_versions_are_compared_as_numbers() -> None:
+    from knowledge_graph.graph_store import _version_order
+
+    assert _version_order("1.10") > _version_order("1.9") > _version_order("1.4")

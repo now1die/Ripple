@@ -104,8 +104,8 @@ def test_accepts_string_input() -> None:
 
 
 def test_rejects_unsupported_language() -> None:
-    with pytest.raises(UnsupportedLanguageError, match="only 'python' is supported"):
-        parse_source("const value = 42;", language="javascript")
+    with pytest.raises(UnsupportedLanguageError, match="Unsupported language 'cobol'"):
+        parse_source("STOP RUN.", language="cobol")
 
 
 def test_reports_multiple_missing_nodes() -> None:

@@ -59,9 +59,9 @@ accepted in worktree mode without matching snapshot-specific run metadata.
 |---|---|
 | `Repository` | The project |
 | `File`, `Module`, `Class`, `Function`, `Method` | Code in the repository |
-| `ExternalModule` | An imported module that is not in the repository |
+| `ExternalModule` | An imported module that is not in the repository, with its `ecosystem` |
 | `CandidateClaim` | An import, call or base class that could not be resolved |
-| `Test` | A discovered pytest test |
+| `Test` | A discovered test, with its `framework` |
 | `Commit` | A commit. Only the analyzed ones are produced so far |
 | `CIRun`, `IssueReference`, `Evidence` | Test runs, unverified commit-message references, and evidence |
 
@@ -79,6 +79,10 @@ accepted in worktree mode without matching snapshot-specific run metadata.
 | `FIXES` | Reserved for a verified commit/PR → issue relationship |
 | `OBSERVED_IN` | Test → CIRun |
 
+- **All languages share these nodes.** `language` and `kind` tell them apart: a Go struct
+  or a Java interface is a `Class` node. The
+  [contract](../docs/contract/README.md#languages) lists the supported languages and
+  their limits.
 - **Facts and guesses are separate.** Only code relationships marked `resolved`
   become code edges. The others are `CandidateClaim` nodes with a `status` of
   `unresolved` or `ambiguous`. Commit-message issue references are represented as
@@ -169,7 +173,7 @@ The file is checked before anything is written. It is rejected if
 
 ```json
 {
-  "schema_version": "1.4",
+  "schema_version": "1.5",
   "repository": "my-project",
   "commit_hash": "<full hash>",
   "snapshot_id": "commit:<full hash>",

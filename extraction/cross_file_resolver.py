@@ -456,9 +456,12 @@ def _reexported_symbol(
         ):
             # "import a.b" binds "a", not the module that it names.
             return None, "unresolved"
-        target, _, status = _resolve_import_target(
-            relationship, index, visited | {key}
-        )
+        try:
+            target, _, status = _resolve_import_target(
+                relationship, index, visited | {key}
+            )
+        except RecursionError:
+            return None, "unresolved"  # A very long chain of imports.
         if status == "ambiguous":
             return None, "ambiguous"
         if target is None:
@@ -988,13 +991,27 @@ def _inherited_method_target(
     if direct_ids:
         return next(iter(direct_ids)), False
 
-    def visit(current_class_id: str, visited: frozenset[str]) -> tuple[set[str], bool, bool]:
-        if current_class_id in visited:
-            return set(), True, False
-        next_visited = visited | {current_class_id}
-        candidates: set[str] = set()
-        unknown = False
-        ambiguous = False
+    candidates: set[str] = set()
+    unknown = False
+    ambiguous = False
+    # Every class is visited once and without recursion, so that neither long chains
+    # nor many paths to the same base are a problem. The flag marks leaving a class.
+    stack = [(class_id, False)]
+    active: set[str] = set()
+    finished: set[str] = set()
+    while stack:
+        current_class_id, is_leaving = stack.pop()
+        if is_leaving:
+            active.discard(current_class_id)
+            finished.add(current_class_id)
+            continue
+        if current_class_id in active:
+            unknown = True  # The classes inherit from each other.
+            continue
+        if current_class_id in finished:
+            continue
+        active.add(current_class_id)
+        stack.append((current_class_id, True))
         for base_id, status in bases_by_class.get(current_class_id, ()):
             if status == "ambiguous":
                 ambiguous = True
@@ -1002,28 +1019,18 @@ def _inherited_method_target(
             if status != "resolved" or base_id is None:
                 unknown = True
                 continue
-            base_methods = [
-                entity
-                for entity in index.definitions_by_parent.get(
-                    (base_id, method_name), ()
-                )
+            base_ids = {
+                entity.id
+                for entity in index.definitions_by_parent.get((base_id, method_name), ())
                 if entity.type == "method"
-            ]
-            base_ids = {entity.id for entity in base_methods}
+            }
             if len(base_ids) > 1:
                 ambiguous = True
             elif base_ids:
                 candidates.update(base_ids)
             else:
-                nested, nested_unknown, nested_ambiguous = visit(
-                    base_id, next_visited
-                )
-                candidates.update(nested)
-                unknown = unknown or nested_unknown
-                ambiguous = ambiguous or nested_ambiguous
-        return candidates, unknown, ambiguous
+                stack.append((base_id, False))
 
-    candidates, unknown, ambiguous = visit(class_id, frozenset())
     if ambiguous or len(candidates) > 1:
         return None, True
     if unknown or not candidates:

@@ -7,6 +7,7 @@ from collections import defaultdict
 from extraction.ast_extractor import CodeEntity
 from knowledge_graph.entity_ids import node_uid
 from knowledge_graph.model import GraphEdge, GraphSnapshot
+from knowledge_graph.normalization import external_module_uid
 
 EXTRACTOR = "dependency-extractor"
 
@@ -46,11 +47,10 @@ def build_dependency_edges(analysis, snapshot: GraphSnapshot) -> list[GraphEdge]
                     continue
                 key = (source_module.id, target_module.id)
             else:
-                module = rel.attributes.get("imported_module")
-                external_uid = node_uid(repository, f"external:{module}")
+                external_uid = external_module_uid(repository, rel)
                 if external_uid not in known_uids:
                     continue
-                key = (source_module.id, f"external:{module}")
+                key = (source_module.id, external_uid.removeprefix(f"{repository}|"))
             lines[key].add(rel.start_line)
 
     edges = []
