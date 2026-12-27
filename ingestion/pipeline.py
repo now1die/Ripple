@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Literal
 
-from extraction.ast_extractor import ExtractionResult, extract_code_entities
-from extraction.cross_file_resolver import resolve_cross_file_relationships
+from extraction.ast_extractor import ExtractionResult
+from extraction.languages import ADAPTERS, Project, adapter_for
 from ingestion.language_detector import (
     FileOrigin,
     LanguageDetection,
     detect_language,
     detect_origin,
 )
-from ingestion.parser import parse_source
 from ingestion.repository_loader import (
     RepositorySnapshot,
     load_repository,
@@ -40,7 +40,7 @@ class RepositoryAnalysisError(Exception):
 
 @dataclass(frozen=True)
 class FileAnalysis:
-    """Language detection and optional Python extraction for one tracked file."""
+    """Language detection and, for supported languages, extraction of one file."""
 
     file_path: str
     detection: LanguageDetection
@@ -62,9 +62,18 @@ class RepositoryAnalysisResult:
 
     @property
     def extraction_results(self) -> tuple[ExtractionResult, ...]:
-        """Return resolved extraction results for supported Python files."""
+        """Return resolved extraction results for all analyzed files."""
         return tuple(
             file.extraction_result
+            for file in self.files
+            if file.extraction_result is not None
+        )
+
+    @property
+    def analyzed_files(self) -> tuple[FileAnalysis, ...]:
+        """Return the files whose code was analyzed, even with syntax errors."""
+        return tuple(
+            file
             for file in self.files
             if file.extraction_result is not None
         )
@@ -74,8 +83,8 @@ class RepositoryAnalysisResult:
         """Return tracked files parsed as Python, including files with syntax errors."""
         return tuple(
             file
-            for file in self.files
-            if file.extraction_result is not None
+            for file in self.analyzed_files
+            if file.detection.language == "python"
         )
 
     @property
@@ -83,7 +92,7 @@ class RepositoryAnalysisResult:
         """Return parsed files whose syntax errors may have hidden some code."""
         return tuple(
             file.file_path
-            for file in self.python_files
+            for file in self.analyzed_files
             if file.extraction_result.parse_status.has_error
         )
 
@@ -94,23 +103,15 @@ def _analyze_file(
     detection: LanguageDetection,
 ) -> FileAnalysis:
     origin = detect_origin(file_path, content)
-    if detection.category != "source" or detection.language != "python":
+    adapter = adapter_for(detection.language)
+    if adapter is None:
         return FileAnalysis(file_path=file_path, detection=detection, origin=origin)
 
     try:
-        parse_result = parse_source(content, language="python")
+        extraction_result = adapter.extract(content, file_path, detection.language)
     except Exception as error:
         raise RepositoryAnalysisError(
-            "Python parsing",
-            str(error),
-            file_path,
-        ) from error
-
-    try:
-        extraction_result = extract_code_entities(parse_result, file_path)
-    except Exception as error:
-        raise RepositoryAnalysisError(
-            "entity extraction",
+            f"{detection.language} extraction",
             str(error),
             file_path,
         ) from error
@@ -123,42 +124,53 @@ def _analyze_file(
     )
 
 
-def _resolve_extractions(
-    files: tuple[FileAnalysis, ...],
-    extractions: Iterable[ExtractionResult],
+def _link_files(
+    files: tuple[FileAnalysis, ...], contents: Mapping[str, bytes]
 ) -> tuple[FileAnalysis, ...]:
-    try:
-        resolved = resolve_cross_file_relationships(extractions)
-        resolved_results = iter(resolved)
-        updated: list[FileAnalysis] = []
-        for file in files:
-            if file.extraction_result is None:
-                updated.append(file)
-                continue
-            try:
-                extraction_result = next(resolved_results)
-            except StopIteration as error:
-                raise ValueError(
-                    "Resolver returned fewer results than it received."
-                ) from error
-            updated.append(replace(file, extraction_result=extraction_result))
-        if next(resolved_results, None) is not None:
-            raise ValueError("Resolver returned more results than it received.")
-    except Exception as error:
-        raise RepositoryAnalysisError(
-            "cross-file relationship resolution",
-            str(error),
-        ) from error
-    return tuple(updated)
+    """Resolve the relationships between files, separately for each adapter."""
+    analyzed = {
+        file.file_path: file for file in files if file.extraction_result is not None
+    }
+    project = Project(
+        contents=contents,
+        modules={
+            path: file.extraction_result.entities[0] for path, file in analyzed.items()
+        },
+    )
+    linked: dict[str, ExtractionResult] = {}
+    for adapter in ADAPTERS:
+        results = {
+            path: file.extraction_result
+            for path, file in analyzed.items()
+            if file.detection.language in adapter.languages
+        }
+        if not results:
+            continue
+        try:
+            updated = adapter.link(results, project)
+            if updated.keys() != results.keys():
+                raise ValueError("Resolver returned other files than it received.")
+        except Exception as error:
+            raise RepositoryAnalysisError(
+                "cross-file relationship resolution",
+                str(error),
+            ) from error
+        linked.update(updated)
+    return tuple(
+        replace(file, extraction_result=linked[file.file_path])
+        if file.file_path in linked
+        else file
+        for file in files
+    )
 
 
 def analyze_repository(
     repository_path: str | Path,
 ) -> RepositoryAnalysisResult:
-    """Load and analyze tracked Python files in a Git working tree.
+    """Load and analyze the tracked files of supported languages.
 
     Other tracked files are retained in ``files`` with their language detection
-    result and are not sent to the Python parser. Repository loading errors are
+    result only. Repository loading errors are
     raised unchanged as ``RepositoryLoadError`` subclasses.
     """
     snapshot: RepositorySnapshot = load_repository(repository_path)
@@ -208,12 +220,7 @@ def _analyze_snapshot(
         )
         for file_path, content in snapshot.files.items()
     )
-    extraction_results = (
-        file.extraction_result
-        for file in analyzed_files
-        if file.extraction_result is not None
-    )
-    resolved_files = _resolve_extractions(analyzed_files, extraction_results)
+    resolved_files = _link_files(analyzed_files, snapshot.files)
 
     return RepositoryAnalysisResult(
         repository_path=repository_path,
