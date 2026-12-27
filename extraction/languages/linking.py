@@ -25,6 +25,8 @@ from extraction.cross_file_resolver import _with_resolution
 from extraction.languages.base import Project
 
 _CALLABLE = {"function", "method"}
+# Where members come from first. Everything else, such as interfaces, comes last.
+_BASE_ORDER = {"mixin": 0, "extends": 1}
 _OWN_TYPE = {"Self", "self", "this", "static"}
 
 
@@ -74,6 +76,10 @@ def full_name(entity: CodeEntity) -> str:
     return str(entity.attributes.get("full_name") or "")
 
 
+def lookup_name(entity: CodeEntity) -> str:
+    return str(entity.attributes.get("lookup_name") or entity.name)
+
+
 def unique(entities: Iterable[Symbol]) -> tuple[Symbol, ...]:
     return tuple(
         {item.id if isinstance(item, CodeEntity) else item: item for item in entities}.values()
@@ -89,6 +95,8 @@ class Linker:
     calls_create_objects = False
     # Overloads exist, and a call with the wrong number of arguments cannot match.
     checks_arguments = False
+    # Code outside the tests cannot use code from the tests.
+    separates_tests = False
     # Name of the ecosystem that external modules belong to.
     ecosystem = ""
 
@@ -105,6 +113,7 @@ class Linker:
             lambda: defaultdict(list)
         )
         self.packages: set[str] = set()
+        self.extensions: dict[str, list[CodeEntity]] = defaultdict(list)
         self._depth = 0
         self.bases: dict[str, list[tuple[str, Found]]] = defaultdict(list)
         for file in self.files.values():
@@ -114,9 +123,11 @@ class Linker:
                 if entity.type == "module":
                     continue
                 self.by_full_name[full_name(entity)].append(entity)
+                if "extends_type" in entity.attributes:
+                    self.extensions[entity.name].append(entity)
                 parent = entity.attributes.get("parent_entity_id")
                 if isinstance(parent, str) and "owner" not in entity.attributes:
-                    self.children[parent][entity.name].append(entity)
+                    self.children[parent][lookup_name(entity)].append(entity)
                 self._add_package(full_name(entity).rpartition(".")[0])
             self._add_package(file.package)
 
@@ -147,7 +158,50 @@ class Linker:
         """Say whether an external module is part of the language, if that is known."""
         return None
 
+    def sees_extension(self, file: SourceFile, extension: CodeEntity) -> bool:
+        """Say whether a function that extends a type can be called in the file."""
+        return False
+
     # Lookup
+
+    def namespace_of(self, entity: CodeEntity) -> str:
+        """Return the namespace or package that the entity is written in."""
+        while entity.type != "module":
+            parent = self.entities[str(entity.attributes["parent_entity_id"])]
+            if parent.type == "module":
+                path = f"{entity.attributes.get('owner', '')}.{lookup_name(entity)}".lstrip(".")
+                return full_name(entity).removesuffix(path).rstrip(".")
+            entity = parent
+        return full_name(entity)
+
+    def ancestors(self, classes: Iterable[Symbol]) -> list[CodeEntity]:
+        """Return the types and all their known base types, nearest first."""
+        found: dict[str, CodeEntity] = {}
+        queue = list(classes)
+        while queue:
+            item = queue.pop(0)
+            if isinstance(item, CodeEntity) and item.type == "class" and item.id not in found:
+                found[item.id] = item
+                for _, targets in self.bases[item.id]:
+                    queue.extend(targets or ())
+        return list(found.values())
+
+    def extension_methods(
+        self, file: SourceFile, classes: Iterable[Symbol], name: str
+    ) -> tuple[CodeEntity, ...]:
+        """Return the visible functions that add ``name`` to a type from outside it."""
+        found = [item for item in self.extensions.get(name, ()) if self.sees_extension(file, item)]
+        if not found:
+            return ()
+        types = {item.id for item in self.ancestors(classes)}
+        return tuple(
+            item
+            for item in found
+            for extended in self.resolve_type(
+                self.file_of[item.id], item, str(item.attributes["extends_type"])
+            )[:1]
+            if extended.id in types
+        )
 
     def in_package(self, package: str, name: str) -> Found:
         """Look up a direct member of a package or type by its full name."""
@@ -207,12 +261,12 @@ class Linker:
                 return tuple(own)
         seen |= {item.id for item in classes}
         # A class method wins over an interface method with the same name.
-        for kinds in ({"extends"}, None):
+        for order in range(3):
             hidden = False
             candidates: list[Symbol] = []
             for item in classes:
                 for kind, targets in self.bases[item.id]:
-                    if (kinds is not None) != (kind == "extends"):
+                    if _BASE_ORDER.get(kind, 2) != order:
                         continue
                     if not targets:
                         hidden = True
@@ -229,16 +283,23 @@ class Linker:
                 return unique(candidates)
         return None
 
-    def lookup(self, file: SourceFile, entity: CodeEntity, name: str) -> Found:
-        """Look up a type, namespace or function by its first name."""
+    def lookup(
+        self, file: SourceFile, entity: CodeEntity, name: str, outside: bool = False
+    ) -> Found:
+        """Look up a type, namespace or function by its first name.
+
+        With ``outside``, the names inside the entity itself are not used.
+        """
         scope: CodeEntity | None = entity
+        if outside:
+            scope = self.entities[str(entity.attributes["parent_entity_id"])]
         while scope is not None:
             nested = self.children[scope.id].get(name)
             if nested and scope.type != "class":
                 return tuple(nested)
             if nested and (types := [item for item in nested if item.type == "class"]):
                 return tuple(types)
-            if scope.type == "class" and scope.name == name:
+            if scope.type == "class" and lookup_name(scope) == name:
                 return (scope,)
             parent = scope.attributes.get("parent_entity_id")
             scope = self.entities.get(parent) if isinstance(parent, str) else None
@@ -268,9 +329,11 @@ class Linker:
             found.extend(result or ())
         return unique(found) or None
 
-    def resolve_name(self, file: SourceFile, entity: CodeEntity, path: list[str]) -> Found:
+    def resolve_name(
+        self, file: SourceFile, entity: CodeEntity, path: list[str], outside: bool = False
+    ) -> Found:
         """Resolve a dotted name that does not involve a value, such as a type."""
-        found = self.lookup(file, entity, path[0])
+        found = self.lookup(file, entity, path[0], outside)
         for part in path[1:]:
             if not found:
                 return found
@@ -318,18 +381,10 @@ class Linker:
 
     def field_type(self, classes: tuple[CodeEntity, ...], name: str) -> tuple[CodeEntity, ...] | None:
         """Return the type of a field, or None if there is no such field."""
-        seen: set[str] = set()
-        queue = list(classes)
-        while queue:
-            item = queue.pop(0)
-            if item.id in seen:
-                continue
-            seen.add(item.id)
+        for item in self.ancestors(classes):
             declared = item.attributes.get("field_types") or {}
             if name in declared:
                 return self.resolve_type(self.file_of[item.id], item, declared[name])
-            for _, targets in self.bases[item.id]:
-                queue.extend(target for target in targets or () if isinstance(target, CodeEntity))
         return None
 
     # Calls
@@ -386,6 +441,8 @@ class Linker:
     ) -> Found:
         path = target_path.split(".")
         name = path[-1]
+        if category == "constructor" and path[0] in _OWN_TYPE:
+            return self.resolve_type(file, entity, target_path)
         if category == "constructor":
             return tuple(
                 symbol
@@ -400,7 +457,8 @@ class Linker:
                 return found
             if inherited_only:
                 return self.member(found, name, inherited_only=True)
-            return self.descend(found, name)
+            members = self.descend(found, name)
+            return members or self.extension_methods(file, found, name) or members
 
         if name in {"this", "super", "Self"} or is_local:
             return HIDDEN
@@ -420,6 +478,13 @@ class Linker:
                     return found
         return self.lookup(file, entity, name)
 
+    def _can_use(self, file: SourceFile, target: CodeEntity) -> bool:
+        return (
+            not self.separates_tests
+            or bool(file.module.attributes.get("is_test_code"))
+            or not self.file_of[target.id].module.attributes.get("is_test_code")
+        )
+
     def _fits(self, candidate: Symbol, count: int | None) -> bool:
         if (
             not self.checks_arguments
@@ -429,7 +494,9 @@ class Linker:
         ):
             return True
         parameters = candidate.attributes["parameters"]
-        required = sum(not item.get("is_optional") for item in parameters)
+        required = sum(
+            not (item.get("is_optional") or item.get("is_receiver")) for item in parameters
+        )
         variadic = any(item["kind"] == "var_positional" for item in parameters)
         return required <= count and (variadic or count <= len(parameters))
 
@@ -452,6 +519,7 @@ class Linker:
             for symbol in self.choose(file, unique(found))
             if isinstance(symbol, CodeEntity)
             and symbol.type != "module"
+            and self._can_use(file, symbol)
             and self._fits(symbol, item.attributes.get("argument_count"))
         ]
         return self.one(candidates)
@@ -519,10 +587,11 @@ class Linker:
                 if item.type != "INHERITS":
                     continue
                 source = self.entities[item.source_entity_id]
-                # A class is not its own base, even if the names are the same.
-                parent = self.entities[source.attributes["parent_entity_id"]]
                 path = str(item.attributes["base_name"]).split(".")
-                found = self.resolve_name(file, parent, path) or ()
+                if item.attributes.get("is_absolute"):
+                    path = ["global", *path]
+                # A class is not its own base, even if the names are the same.
+                found = self.resolve_name(file, source, path, outside=True) or ()
                 candidates = [
                     symbol
                     for symbol in found

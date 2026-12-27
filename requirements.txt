@@ -5,6 +5,9 @@ tree-sitter-typescript
 tree-sitter-html
 tree-sitter-java
 tree-sitter-go
+tree-sitter-kotlin
+tree-sitter-c-sharp
+tree-sitter-php
 tree-sitter-bash
 pytest
 pytest-cov>=5,<8

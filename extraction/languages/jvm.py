@@ -1,4 +1,4 @@
-"""Java."""
+"""Java and Kotlin, which can use each other's code."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from extraction.languages.builder import (
     has_token,
     parameter,
     text,
+    type_name,
     walk,
 )
 from extraction.languages.linking import (
@@ -43,6 +44,10 @@ _JAVA_CLASSES = {
 }
 
 
+_SOURCE_ROOT = re.compile(r"(?:.*/)?src/[^/]+/(?:java|kotlin)(?=/)")
+_KOTLIN_TYPES = ("user_type", "nullable_type", "function_type", "parenthesized_type")
+
+
 def _is_test_path(path: str) -> bool:
     return bool(re.search(r"(^|/)src/[a-zA-Z]*[tT]est/|Tests?\.(java|kts?)$", path))
 
@@ -51,7 +56,6 @@ class _JavaExtractor:
     def __init__(self, builder: Builder, is_test_code: bool) -> None:
         self.builder = builder
         self.is_test_code = is_test_code
-        self.anonymous_classes = 0
 
     def root(self) -> Scope:
         scope = self.builder.root
@@ -98,15 +102,6 @@ class _JavaExtractor:
             ]
             for item in items:
                 self.builder.add_base(item, scope, text(item), kind)
-
-    def anonymous_class(self, body: Node, scope: Scope, base: str | None, at: Node) -> Scope:
-        self.anonymous_classes += 1
-        inner = self.builder.declare(
-            body, "class", f"${self.anonymous_classes}", scope, kind="anonymous"
-        )
-        if base:
-            self.builder.add_base(at, inner, base)
-        return inner
 
     def visit(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]] | None:
         kind = node.type
@@ -176,14 +171,14 @@ class _JavaExtractor:
             return [
                 (
                     child,
-                    self.anonymous_class(child, scope, created, node)
+                    self.builder.anonymous_class(child, scope, created, node)
                     if child.type == "class_body"
                     else scope,
                 )
                 for child in node.named_children
             ]
         elif kind == "enum_constant" and (body := node.child_by_field_name("body")):
-            inner = self.anonymous_class(body, scope, scope.draft.name, node)
+            inner = self.builder.anonymous_class(body, scope, scope.draft.name, node)
             return [(child, inner if child == body else scope) for child in node.named_children]
         return None
 
@@ -239,18 +234,283 @@ class _JavaExtractor:
         )
 
 
+class _KotlinExtractor(_JavaExtractor):
+    def extract(self, root: Node) -> None:
+        header = next(children(root, "package_header"), None)
+        if header is not None:
+            self.builder.set_root_name(self.name(next(children(header), None)))
+        walk(root, self.root(), self.visit)
+
+    @staticmethod
+    def name(node: Node | None) -> str:
+        return re.sub(r"\s*\.\s*", ".", text(node)).replace("`", "")
+
+    def annotations(self, node: Node) -> list[dict[str, object]]:
+        found = []
+        for modifiers in children(node, "modifiers"):
+            for item in children(modifiers, "annotation"):
+                match = re.match(r"@(?:\w+:)?([\w.]+)", text(item))
+                if match:
+                    found.append(decorator(match[1], item))
+        return found
+
+    @staticmethod
+    def declared_type(node: Node | None) -> str | None:
+        return text(next(children(node, *_KOTLIN_TYPES), None)) or None
+
+    def parameters(self, node: Node | None) -> list[dict[str, object]]:
+        found: list[dict[str, object]] = []
+        is_variadic = False
+        for item in node.children if node is not None else ():
+            if item.type == "parameter_modifiers":
+                is_variadic = "vararg" in text(item).split()
+            elif item.type in {"parameter", "class_parameter"}:
+                is_variadic |= has_token(item, "vararg")
+                found.append(
+                    parameter(
+                        self.name(next(children(item, "identifier"), None)),
+                        None if is_variadic else self.declared_type(item),
+                        text(item),
+                        variadic=is_variadic,
+                        optional=has_token(item, "="),
+                    )
+                )
+                is_variadic = False
+            elif item.type == "=" and found:
+                found[-1]["is_optional"] = True
+        return found
+
+    @staticmethod
+    def value_type(value: Node | None) -> str | None:
+        if value is None or value.type != "call_expression":
+            return None
+        callee = value.named_children[0]
+        if callee.type == "call_expression":  # "make(x) { ... }"
+            callee = callee.named_children[0]
+        return "=" + text(callee).replace("!!", "")
+
+    def bases(self, node: Node, scope: Scope) -> None:
+        for item in children(node, "delegation_specifiers"):
+            for specifier in children(item, "delegation_specifier"):
+                child = next(children(specifier), None)
+                name = child
+                if child is not None and child.type != "user_type":
+                    name = next(children(child, "user_type"), None)
+                is_class = child is not None and child.type == "constructor_invocation"
+                is_class |= scope.draft.attributes["kind"] == "interface"
+                self.builder.add_base(
+                    specifier, scope, text(name), "extends" if is_class else "implements"
+                )
+
+    def visit(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]] | None:
+        kind = node.type
+        if kind in {"class_declaration", "object_declaration"}:
+            return self.visit_class(node, scope)
+        if kind == "companion_object":
+            return None  # Its members are used like static members of the class.
+        if kind == "object_literal":
+            inner = self.builder.anonymous_class(node, scope)
+            self.bases(node, inner)
+            return [(child, inner) for child in children(node)]
+        if kind == "enum_entry" and (body := next(children(node, "class_body"), None)):
+            inner = self.builder.anonymous_class(body, scope, scope.draft.name, node)
+            return [(child, inner if child == body else scope) for child in children(node)]
+        if kind == "type_alias":
+            inner = self.builder.declare(
+                node, "class", self.name(node.child_by_field_name("type")), scope, kind="type"
+            )
+            self.builder.add_base(node, inner, self.declared_type(node) or "", "alias")
+            return []
+        if kind in {"function_declaration", "secondary_constructor"}:
+            return self.visit_function(node, scope)
+        if kind == "import":
+            name = next(children(node, "qualified_identifier"), None)
+            alias = next(children(node, "identifier"), None)
+            self.builder.add_import(
+                node,
+                scope,
+                self.name(name),
+                "*" if has_token(node, "*") else None,
+                self.name(alias) or None,
+            )
+            return []
+        if kind == "package_header":
+            return []
+        if kind == "property_declaration":
+            for variable in children(node, "variable_declaration"):
+                declared = self.declared_type(variable) or self.value_type(
+                    next(children(node, "call_expression"), None)
+                )
+                self.builder.bind(scope, self.variable(variable), declared)
+            for variables in children(node, "multi_variable_declaration"):
+                for variable in children(variables, "variable_declaration"):
+                    self.builder.bind(scope, self.variable(variable))
+        elif kind == "for_statement":
+            for variables in children(node, "variable_declaration", "multi_variable_declaration"):
+                for variable in children(variables, "variable_declaration") or ():
+                    self.builder.bind(scope, self.variable(variable))
+                if variables.type == "variable_declaration":
+                    self.builder.bind(
+                        scope, self.variable(variables), self.declared_type(variables)
+                    )
+        elif kind == "catch_block":
+            self.builder.bind(
+                scope,
+                self.name(next(children(node, "identifier"), None)),
+                self.declared_type(node),
+            )
+        elif kind == "lambda_literal":
+            names = [
+                self.variable(item)
+                for parameters in children(node, "lambda_parameters")
+                for item in self.variables(parameters)
+            ]
+            inner = self.builder.anonymous(scope, names or ["it"])
+            return [(child, inner) for child in children(node) if child.type != "lambda_parameters"]
+        elif kind == "anonymous_function":
+            inner = self.builder.anonymous(scope)
+            for item in self.parameters(next(children(node, "function_value_parameters"), None)):
+                self.builder.bind(inner, str(item["name"] or ""), item["type"])
+            return [(child, inner) for child in children(node, "function_body")]
+        elif kind == "call_expression":
+            return self.visit_call(node, scope)
+        elif kind == "binary_expression":
+            # The grammar reads "make<Cart>(1)" as "(make < Cart) > (1)".
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if (
+                left is not None
+                and right is not None
+                and left.type == "binary_expression"
+                and right.type == "parenthesized_expression"
+                and text(node.child_by_field_name("operator")) == ">"
+                and text(left.child_by_field_name("operator")) == "<"
+            ):
+                callee = left.child_by_field_name("left")
+                self.builder.add_call(node, scope, self.callee(callee), right.named_child_count)
+                return [(callee, scope), (right, scope)] if callee is not None else None
+        return None
+
+    def variables(self, node: Node) -> Iterable[Node]:
+        for child in children(node):
+            if child.type == "variable_declaration":
+                yield child
+            elif child.type == "multi_variable_declaration":
+                yield from children(child, "variable_declaration")
+
+    def variable(self, node: Node) -> str:
+        return self.name(next(children(node, "identifier"), None))
+
+    @staticmethod
+    def callee(node: Node | None) -> str:
+        return text(node).replace("!!", "").replace("`", "")
+
+    def visit_call(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]] | None:
+        callee, *arguments = children(node)
+        if (
+            callee.type == "call_expression"
+            and [item.type for item in arguments] == ["annotated_lambda"]
+            and callee.named_children[-1].type == "value_arguments"
+        ):
+            # "make(1) { ... }" is one call, whose last argument is the block.
+            callee, *inner_arguments = children(callee)
+            arguments = [*inner_arguments, *arguments]
+        count = 0
+        is_countable = True
+        for item in arguments:
+            if item.type == "value_arguments":
+                count += sum(1 for _ in children(item, "value_argument"))
+                # "*list" passes any number of arguments.
+                is_countable &= not any(
+                    text(value).startswith("*") for value in children(item, "value_argument")
+                )
+            elif item.type == "annotated_lambda":
+                count += 1
+        self.builder.add_call(node, scope, self.callee(callee), count if is_countable else None)
+        return [(callee, scope), *((item, scope) for item in arguments)]
+
+    def visit_class(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]]:
+        kind = "object" if node.type == "object_declaration" else "class"
+        for word in ("interface", "enum", "annotation"):
+            if has_token(node, word):
+                kind = word
+        inner = self.builder.declare(
+            node,
+            "class",
+            self.name(node.child_by_field_name("name")),
+            scope,
+            kind=kind,
+            decorators=self.annotations(node),
+        )
+        self.bases(node, inner)
+        for constructor in children(node, "primary_constructor"):
+            for parameters in children(constructor, "class_parameters"):
+                for item in self.parameters(parameters):
+                    self.builder.bind(inner, str(item["name"] or ""), item["type"])
+        return [(child, inner) for child in children(node) if child.type != "modifiers"]
+
+    def visit_function(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]]:
+        name = self.name(node.child_by_field_name("name")) or scope.draft.name
+        parameters = next(children(node, "function_value_parameters"), None)
+        body = next(children(node, "function_body", "block"), None)
+        types = list(children(node, *_KOTLIN_TYPES))
+        start = parameters.start_byte if parameters is not None else node.end_byte
+        receiver = next((text(item) for item in types if item.start_byte < start), None)
+        returns = next((text(item) for item in types if item.start_byte > start), None)
+        if returns is None and body is not None and body.type == "function_body":
+            returns = self.value_type(next(children(body), None))
+        annotations = self.annotations(node)
+        names = {str(item["name"]).rpartition(".")[2] for item in annotations}
+        is_test = not names.isdisjoint(_TEST_ANNOTATIONS)
+        extended = type_name(receiver)
+        is_method = scope.draft.type == "class" or extended is not None
+        attributes: dict[str, object] = {"test_framework": "junit"} if is_test else {}
+        if extended:
+            attributes["extends_type"] = extended
+        kind = "constructor" if node.type == "secondary_constructor" else "function"
+        if kind != "constructor" and is_method:
+            kind = "extension" if extended else "method"
+        inner = self.builder.declare(
+            node,
+            "method" if is_method else "function",
+            name,
+            scope,
+            kind=kind,
+            owner=extended,
+            parameters=self.parameters(parameters),
+            decorators=annotations,
+            is_async=has_token(node, "suspend"),
+            is_test=is_test,
+            returns=returns,
+            **attributes,
+        )
+        return [(child, inner) for child in (parameters, body) if child is not None]
+
+
 class _JvmLinker(Linker):
+    calls_create_objects = True
     implicit_this = True
     checks_arguments = True
+    separates_tests = True
     ecosystem = "jvm"
 
     def __init__(self, results: Mapping[str, ExtractionResult], project: Project) -> None:
         super().__init__(results, project)
         self.roots = {path: self.source_root(file) for path, file in self.files.items()}
+        self.imported = {
+            path: {
+                item.attributes["imported_module"]
+                for item in file.result.relationships
+                if item.type == "IMPORTS"
+            }
+            for path, file in self.files.items()
+        }
 
     @staticmethod
     def source_root(file: SourceFile) -> str:
         """Return the folder that the file's package starts in."""
+        if match := _SOURCE_ROOT.match(file.path):
+            return match[0]
         directory = posixpath.dirname(file.path)
         folder = file.package.replace(".", "/")
         if folder and (directory == folder or directory.endswith(f"/{folder}")):
@@ -279,7 +539,10 @@ class _JvmLinker(Linker):
             for item in entities
             if self.project_of(self.roots[self.file_of[item.id].path]) == project
         ]
-        return tuple(same_project) or found
+        # Kotlin declares code for all platforms here, and implements it per platform.
+        remaining = same_project or entities
+        common = [item for item in remaining if "/commonMain/" in self.file_of[item.id].path]
+        return tuple(common or remaining)
 
     def link_import(self, file: SourceFile, item: Relationship) -> ImportLink:
         name = str(item.attributes["imported_module"])
@@ -298,6 +561,15 @@ class _JvmLinker(Linker):
             if len(targets) == 1 or (targets and self.is_one_type(list(targets))):
                 return ImportLink(targets=targets[:1])
             return ImportLink(ambiguous=True)
+        if extensions := [
+            item
+            for item in self.extensions.get(last, ())
+            if self.namespace_of(item) == package
+        ]:
+            chosen = self.choose(file, tuple(extensions))
+            if len(chosen) == 1 and isinstance(chosen[0], CodeEntity):
+                return ImportLink(targets=(chosen[0],))
+            return ImportLink(ambiguous=True)
         file.bindings[alias] = HIDDEN
         if package in self.packages:
             return ImportLink()  # Generated code, or an inherited static member.
@@ -313,12 +585,20 @@ class _JvmLinker(Linker):
             return (Package(name),)  # A name written in full, such as com.x.Cart.
         return None
 
+    def sees_extension(self, file: SourceFile, extension: CodeEntity) -> bool:
+        package = self.namespace_of(extension)
+        return (
+            file.language == "kotlin"
+            and (package in {file.package, *file.open_packages})
+            or f"{package}.{extension.name}".lstrip(".") in self.imported[file.path]
+        )
+
     def is_standard_library(self, module: str) -> bool | None:
-        return module.split(".")[0] in {"java", "javax", "kotlin", "jdk"} and module != "javax.inject"
+        return module.split(".")[0] in {"java", "kotlin", "jdk"}
 
 
 class JvmAdapter:
-    languages = frozenset({"java"})
+    languages = frozenset({"java", "kotlin"})
 
     def extractor_name(self, language: str) -> str:
         return f"tree-sitter-{language}"
@@ -326,7 +606,8 @@ class JvmAdapter:
     def extract(self, content: bytes, file_path: str, language: str) -> ExtractionResult:
         result = parse_source(content, language)
         builder = Builder(result, file_path)
-        _JavaExtractor(builder, _is_test_path(file_path)).extract(result.root_node)
+        extractor = _JavaExtractor if language == "java" else _KotlinExtractor
+        extractor(builder, _is_test_path(file_path)).extract(result.root_node)
         return builder.finish()
 
     def link(

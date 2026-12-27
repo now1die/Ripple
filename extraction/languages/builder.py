@@ -15,6 +15,9 @@ Attributes that the linker uses:
   local_type    the declared type of that variable, if there is one. "=make" stands
                 for the type that ``make()`` returns
   returns       the declared result type of a function
+  extends_type  for a function that is called like a method of a type, that type.
+                If the type is a parameter, that parameter has ``is_receiver``
+A name that starts with "global." is complete, such as ``\\A\\B`` in PHP.
 """
 
 from __future__ import annotations
@@ -41,9 +44,9 @@ from extraction.ast_extractor import (
 )
 from ingestion.parser import ParseResult
 
-_IDENTIFIER = re.compile(r"[@$#]?[^\W\d][\w$]*[?!]?")
+_IDENTIFIER = re.compile(r"[@$#]?[^\W\d][\w$]*(?:[?!]|`\d+)?")
 _SEPARATOR = re.compile(r"\?\.|!\.|::|\?->|->|\.|\\")
-_DECLARED_TYPE = re.compile(r"[^\W\d][\w$]*(\.[^\W\d][\w$]*)*")
+_DECLARED_TYPE = re.compile(r"[^\W\d][\w$]*(`\d+)?(\.[^\W\d][\w$]*(`\d+)?)*")
 
 
 def text(node: Node | None) -> str:
@@ -165,6 +168,7 @@ class Builder:
         self.root = Scope(self.module, qualified_name, root_name)
         self._drafts = [self.module]
         self._pending: list[_Pending] = []
+        self._anonymous_classes = 0
 
     # Reports from the adapter
 
@@ -189,6 +193,18 @@ class Builder:
         block = Block({name: None for name in names if name}, scope.block)
         return replace(scope, block=block)
 
+    def anonymous_class(
+        self, body: Node, scope: Scope, base: str | None = None, at: Node | None = None
+    ) -> Scope:
+        """Enter a class without a name, such as the body of ``new Base() {...}``."""
+        self._anonymous_classes += 1
+        inner = self.declare(
+            body, "class", f"${self._anonymous_classes}", scope, kind="anonymous"
+        )
+        if base:
+            self.add_base(at or body, inner, base)
+        return inner
+
     def declare(
         self,
         node: Node,
@@ -203,12 +219,16 @@ class Builder:
         is_async: bool = False,
         is_test: bool = False,
         returns: str | None = None,
+        lookup_name: str | None = None,
         **attributes: object,
     ) -> Scope:
-        """Report a class, function or method, and return the scope inside it."""
+        """Report a class, function or method, and return the scope inside it.
+
+        ``lookup_name`` is how code refers to it, if that is not only its name.
+        """
         path = f"{owner}.{name}" if owner else name
         qualified_name = f"{scope.qualified_name}.{path}"
-        full_name = scope.join(path)
+        full_name = scope.join(lookup_name or path)
         values: dict[str, object] = {
             "language": self.result.language,
             "kind": kind,
@@ -229,6 +249,8 @@ class Builder:
             }
         if owner:
             values["owner"] = owner
+        if lookup_name:
+            values["lookup_name"] = lookup_name
         draft = Draft(entity_type, name, qualified_name, node, scope.draft, values | attributes)
         draft.block = scope.block
         for parameter in parameters or []:
@@ -270,8 +292,12 @@ class Builder:
         base = type_name(name)
         if base is None:
             return
+        attributes: dict[str, object] = {"inheritance_kind": kind}
+        if base.startswith("global."):
+            attributes["is_absolute"] = True
+            base = base.removeprefix("global.")
         scope.draft.attributes["base_names"].append(base)
-        self._add("INHERITS", scope, node, {"base_name": base, "inheritance_kind": kind})
+        self._add("INHERITS", scope, node, {"base_name": base, **attributes})
 
     def add_call(
         self,
