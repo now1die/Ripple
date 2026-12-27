@@ -244,7 +244,7 @@ def test_cli_prints_repository_summary(tmp_path: Path, capsys: pytest.CaptureFix
     assert exit_code == 0
     assert f"Commit: {commit_hash}" in captured.out
     assert "Tracked files: 1" in captured.out
-    assert "Python files analyzed: 1" in captured.out
+    assert "Files analyzed: 1" in captured.out
     assert captured.err == ""
 
 
@@ -271,4 +271,4 @@ def test_main_module_runs_from_the_command_line(tmp_path: Path) -> None:
 
     assert completed.returncode == 0
     assert f"Commit: {commit_hash}" in completed.stdout
-    assert "Python files analyzed: 1" in completed.stdout
+    assert "Files analyzed: 1" in completed.stdout

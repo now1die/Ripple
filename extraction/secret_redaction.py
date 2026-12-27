@@ -9,7 +9,7 @@ from typing import Callable
 
 
 _REDACTION_MARKER = b"[REDACTED]"
-_RULESET = "evomind-secret-v2"
+_RULESET = "evomind-secret-v3"
 _PROTECTED_KEYS = {
     "base_commit_hash",
     "blob_hash",
@@ -74,11 +74,19 @@ _KEY_NAME = (
     rb"client[_-]?secret|secret[_-]?key|private[_-]?key|encryption[_-]?key|"
     rb"signing[_-]?key|token|credentials?)"
 )
-# "=", ":", "==", an annotation ("name: str ="), or the end of a dictionary key.
+# "=", ":", "==", an annotation ("name: str ="), or the end of a dictionary key. Other
+# languages also have ":=", "=>", "name[] =", "name { get; set; } =", "name{...}", and
+# defaults such as "name ?? value".
 _SEPARATOR = (
-    rb"(?P<separator>['\"]?\]?[ \t]{0,40}(?:[=!]=|=|:(?:[ \t]{0,8}[\w.\[\], |]{1,80}=)?)[ \t]*\(?)"
+    rb"(?P<separator>(?:['\"]?\]?|\[\w{0,20}\])[ \t]{0,40}"
+    rb"(?:[=!]={1,2}|=>|:=|\?\?=?|\|\|=?|\?:|=|\{(?:[ \t]{0,8}[\w; \t]{1,60}\}[ \t]{0,8}=)?|"
+    rb":(?:[ \t]{0,8}[\w.\[\], |&'<>?*:]{1,80}=)?)[ \t]*"
+    rb"(?:\(|\{|(?:new[ \t]{1,8})?(?:std::)?[sS]tring(?:::from)?\()?[ \t]*)"
 )
-_OPEN_STRING = rb"(?P<prefix>[bBrRuUfF]{0,2})(?P<quote>\"\"\"|'''|\"|')"
+_OPEN_STRING = (
+    rb"(?P<prefix>(?:u8|[bcr]{1,2}\#{1,3}|[bBrRuUfFcL@$]{0,2}))"
+    rb"(?P<quote>\"\"\"|'''|\"|'|`)"
+)
 _STRING_BODY = rb"(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])"
 # References such as "${DB_PASSWORD}" or "{password}" name a secret, not hold it.
 _PLACEHOLDER = re.compile(
@@ -140,10 +148,39 @@ _BUILT_IN_RULES = (
         _credential_assignment,
     ),
     _Rule(
-        # The default in os.getenv("DB_PASSWORD", "value").
+        # export DB_PASSWORD=value, and the same without "export" on its own line.
+        "shell-password",
+        re.compile(
+            rb"(?m)(?P<field>(?:\b(?:export|readonly|local|declare(?: -\w+)?)[ \t]+|^[ \t]*)"
+            rb"(?:[A-Z0-9_]{0,64}(?<![A-Z0-9]))?(?:PASSWORD|PASSWD|PWD|PASSPHRASE|SECRET))"
+            rb"(?P<separator>=)(?P<bare>[^\s'\"`$();,.\[\]{}]{1,1024})(?=[ \t]*(?:$|[;#&]))"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # #define DB_PASSWORD "value"
+        "macro-password",
+        re.compile(
+            rb"(?i)(?P<field>\#[ \t]*define[ \t]+" + _NAME_PREFIX + _PASSWORD_NAME
+            + rb"\d*)(?P<separator>[ \t]+\(?)"
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # <input type="password" value="value">
+        "form-password",
+        re.compile(
+            rb"(?i)(?P<field>\btype=['\"]?password\b[^<>]{0,300}?\bvalue)(?P<separator>=)"
+            + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"
+        ),
+        _credential_assignment,
+    ),
+    _Rule(
+        # The default in os.getenv("DB_PASSWORD", "value"), and define() in PHP.
         "environment-default",
         re.compile(
-            rb"(?i)(?P<field>(?:getenv|environ\.get|setdefault)\([ \t]*['\"]"
+            rb"(?i)(?P<field>(?:getenv|environ\.get|setdefault|\bdefine|\bfetch|\benv|getOrDefault|getProperty)\([ \t]*['\"]"
             + _NAME_PREFIX + rb"(?:" + _PASSWORD_NAME + rb"|" + _KEY_NAME
             + rb")\d*['\"])(?P<separator>[ \t]*,[ \t]*)"
             + _OPEN_STRING + rb"(?P<quoted>" + _STRING_BODY + rb"+)(?P=quote)"

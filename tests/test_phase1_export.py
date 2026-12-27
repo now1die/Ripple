@@ -550,7 +550,7 @@ def test_artifacts_redact_synthetic_secrets_and_preserve_source_identifiers(
     assert "ordinary_identifier" in artifact_text
     assert all(
         document["source_redaction"]["enabled"] is True
-        and document["source_redaction"]["ruleset"] == "evomind-secret-v2"
+        and document["source_redaction"]["ruleset"] == "evomind-secret-v3"
         and document["source_redaction"]["redacted_occurrences"] > 0
         for document in documents.values()
     )

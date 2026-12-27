@@ -287,6 +287,7 @@ def test_language_of_headers(files: dict[str, str], expected: str | None) -> Non
 
 def test_readable_parts_of_a_broken_file_are_kept() -> None:
     broken = "int first(void) { return 1; }\nint ((( {\n#define TWICE(x) ((x) * 2)\n"
-    result = analyze({"a.c": broken + "int second(void) { return TWICE(first()); }\n"})
+    result = analyze({"a.c": broken + "int second(void) { return first(); }\n"})
     assert result.results["a.c"].parse_status.has_error
-    assert {"first", "TWICE"} <= set(result.kinds("a.c"))
+    assert {"first", "second"} <= set(result.kinds("a.c"))
+    assert result.calls("a.c") == {"first": "a.c::first"}
