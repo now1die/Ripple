@@ -184,6 +184,7 @@ class _Extractor:
             parameters=parameters,
             decorators=decorators,
             is_async=has_token(node, "async"),
+            returns=text(node.child_by_field_name("return_type")).lstrip(": ") or None,
             **attributes,
         )
         for extra in names:
@@ -340,6 +341,8 @@ class _Extractor:
             return text(declared).lstrip(": ")
         if value is not None and value.type == "new_expression":
             return text(value.child_by_field_name("constructor"))
+        if value is not None and value.type == "call_expression":
+            return "=" + text(value.child_by_field_name("function"))
         return None
 
     def visit_variable(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]] | None:

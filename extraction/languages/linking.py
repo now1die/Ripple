@@ -25,6 +25,7 @@ from extraction.cross_file_resolver import _with_resolution
 from extraction.languages.base import Project
 
 _CALLABLE = {"function", "method"}
+_OWN_TYPE = {"Self", "self", "this", "static"}
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,7 @@ class Linker:
             lambda: defaultdict(list)
         )
         self.packages: set[str] = set()
+        self._depth = 0
         self.bases: dict[str, list[tuple[str, Found]]] = defaultdict(list)
         for file in self.files.values():
             for entity in file.result.entities:
@@ -281,6 +283,11 @@ class Linker:
         """Return the parts of one type, or nothing if it is unknown or ambiguous."""
         if not name:
             return ()
+        if name.startswith("="):
+            return self.result_type(file, entity, name[1:])
+        if name in _OWN_TYPE:
+            enclosing = self.enclosing_classes(entity)
+            return enclosing[0] if enclosing else ()
         found = self.resolve_name(file, entity, name.split(".")) or ()
         classes = [item for item in found if isinstance(item, CodeEntity) and item.type == "class"]
         if len(classes) == 1:
@@ -288,6 +295,26 @@ class Linker:
         if classes and self.is_one_type(classes):
             return self.parts_of(classes[0])
         return ()
+
+    def result_type(
+        self, file: SourceFile, entity: CodeEntity, path: str
+    ) -> tuple[CodeEntity, ...]:
+        """Return the type that a call of ``path`` gives."""
+        if self._depth > 4:
+            return ()  # Types that are defined through each other.
+        self._depth += 1
+        try:
+            found = self.call_candidates(file, entity, path, False, None, "call") or ()
+            found = self.choose(file, unique(found))
+            if len(found) != 1 or not isinstance(found[0], CodeEntity):
+                return ()
+            [target] = found
+            if target.type == "class":
+                return self.parts_of(target)
+            returns = target.attributes.get("returns")
+            return self.resolve_type(self.file_of[target.id], target, returns)
+        finally:
+            self._depth -= 1
 
     def field_type(self, classes: tuple[CodeEntity, ...], name: str) -> tuple[CodeEntity, ...] | None:
         """Return the type of a field, or None if there is no such field."""
@@ -308,7 +335,12 @@ class Linker:
     # Calls
 
     def receiver(
-        self, file: SourceFile, entity: CodeEntity, item: Relationship, path: list[str]
+        self,
+        file: SourceFile,
+        entity: CodeEntity,
+        path: list[str],
+        is_local: bool,
+        local_type: str | None,
     ) -> tuple[Found, bool]:
         """Resolve what a member is called on, and whether only bases should be used."""
         enclosing = self.enclosing_classes(entity)
@@ -320,8 +352,8 @@ class Linker:
                 return None, False
             found = enclosing[0]
             inherited_only = head == "super"
-        elif item.attributes["is_local"]:
-            found = self.resolve_type(file, entity, item.attributes.get("local_type"))
+        elif is_local:
+            found = self.resolve_type(file, entity, local_type)
         else:
             found = None
             if self.implicit_this:
@@ -344,25 +376,33 @@ class Linker:
         return found, inherited_only
 
     def call_candidates(
-        self, file: SourceFile, entity: CodeEntity, item: Relationship
+        self,
+        file: SourceFile,
+        entity: CodeEntity,
+        target_path: str,
+        is_local: bool,
+        local_type: str | None,
+        category: str,
     ) -> Found:
-        path = str(item.attributes["target_path"]).split(".")
+        path = target_path.split(".")
         name = path[-1]
-        if item.attributes["call_category"] == "constructor":
+        if category == "constructor":
             return tuple(
                 symbol
                 for symbol in self.resolve_name(file, entity, path) or ()
                 if isinstance(symbol, CodeEntity) and symbol.type != "module"
             )
         if len(path) > 1:
-            found, inherited_only = self.receiver(file, entity, item, path[:-1])
+            found, inherited_only = self.receiver(
+                file, entity, path[:-1], is_local, local_type
+            )
             if not found:
                 return found
             if inherited_only:
                 return self.member(found, name, inherited_only=True)
             return self.descend(found, name)
 
-        if name in {"this", "super", "Self"} or item.attributes["is_local"]:
+        if name in {"this", "super", "Self"} or is_local:
             return HIDDEN
         may_be_type = self.calls_create_objects and name[:1].isupper()
         scope: CodeEntity | None = entity
@@ -374,6 +414,8 @@ class Linker:
         if self.implicit_this:
             for classes in self.enclosing_classes(entity):
                 found = self.member(classes, name)
+                if found == HIDDEN and file.bindings.get(name):
+                    break  # Imported by name, so it is not from an unknown base type.
                 if found or (found is not None and not may_be_type):
                     return found
         return self.lookup(file, entity, name)
@@ -394,9 +436,17 @@ class Linker:
     def resolve_call(
         self, file: SourceFile, entity: CodeEntity, item: Relationship
     ) -> tuple[CodeEntity | None, ResolutionStatus]:
-        if item.attributes.get("target_path") is None:
+        attributes = item.attributes
+        if attributes.get("target_path") is None:
             return None, "unresolved"
-        found = self.call_candidates(file, entity, item) or ()
+        found = self.call_candidates(
+            file,
+            entity,
+            str(attributes["target_path"]),
+            bool(attributes["is_local"]),
+            attributes.get("local_type"),
+            str(attributes["call_category"]),
+        ) or ()
         candidates = [
             symbol
             for symbol in self.choose(file, unique(found))

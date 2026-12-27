@@ -8,8 +8,10 @@ the graph and the exports, is shared and does not depend on the language.
 from __future__ import annotations
 
 from extraction.languages.base import LanguageAdapter, Project
+from extraction.languages.golang import GoAdapter
 from extraction.languages.html import HtmlAdapter
 from extraction.languages.javascript import JavaScriptAdapter
+from extraction.languages.jvm import JvmAdapter
 from extraction.languages.python import PythonAdapter
 from extraction.languages.shell import ShellAdapter
 from extraction.languages.styles import StyleAdapter
@@ -20,6 +22,8 @@ ADAPTERS: tuple[LanguageAdapter, ...] = (
     HtmlAdapter(),
     StyleAdapter(),
     ShellAdapter(),
+    JvmAdapter(),
+    GoAdapter(),
 )
 
 _ADAPTER_OF = {

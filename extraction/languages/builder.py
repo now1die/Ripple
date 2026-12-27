@@ -12,7 +12,9 @@ Attributes that the linker uses:
   target_path   the called name, split at its separators and joined with "."
                 It is absent if the call is on the result of an expression
   is_local      the call goes through a parameter or local variable
-  local_type    the declared type of that variable, if there is one
+  local_type    the declared type of that variable, if there is one. "=make" stands
+                for the type that ``make()`` returns
+  returns       the declared result type of a function
 """
 
 from __future__ import annotations
@@ -68,9 +70,15 @@ def split_name(value: str) -> list[str] | None:
 
 
 def type_name(value: str | None) -> str | None:
-    """Return the name of a declared type, or None if it is not a single plain type."""
+    """Return the name of a declared type, or None if it is not a single plain type.
+
+    "=make" means the type of whatever ``make()`` returns.
+    """
     if not value:
         return None
+    if value.startswith("="):
+        path = split_name(value[1:])
+        return "=" + ".".join(path) if path else None
     value = remove_type_arguments(value)
     value = re.sub(r"\b(?:const|mut|dyn|struct|class|enum|final|readonly|typename)\b", " ", value)
     value = re.sub(r"[\s*&?!:]+$|^[\s*&?:]+", "", value.replace("::", ".").replace("\\", "."))
@@ -194,6 +202,7 @@ class Builder:
         decorators: list[dict[str, object]] | None = None,
         is_async: bool = False,
         is_test: bool = False,
+        returns: str | None = None,
         **attributes: object,
     ) -> Scope:
         """Report a class, function or method, and return the scope inside it."""
@@ -216,6 +225,7 @@ class Builder:
                 "is_pytest_fixture": False,
                 "is_parameterized_test": False,
                 "is_test": is_test,
+                "returns": type_name(returns),
             }
         if owner:
             values["owner"] = owner
@@ -413,27 +423,36 @@ class Builder:
             ),
         )
 
-    @staticmethod
-    def _local_variable(item: _Pending) -> dict[str, object]:
+    def _local_variable(self, item: _Pending) -> dict[str, object]:
         """Say whether a call goes through a variable, and the variable's type."""
         path = item.attributes["target_path"]
-        if path is None:
+        found = self._variable(item, str(path).split(".")[0]) if path else None
+        if found is None:
             return {"is_local": False}
-        head = str(path).split(".")[0]
+        [declared] = found
+        if declared is not None and declared.startswith("="):
+            # Calls on other variables are not followed.
+            if self._variable(item, declared[1:].split(".")[0]) is not None:
+                declared = None
+        return {"is_local": True, "local_type": declared}
+
+    @staticmethod
+    def _variable(item: _Pending, head: str) -> tuple[str | None] | None:
+        """Return the type of a variable in a tuple, or None if it is no variable."""
         draft: Draft | None = item.draft
         block = item.block
         while draft is not None:
             while block is not None:
                 if head in block.names:
-                    return {"is_local": True, "local_type": block.names[head]}
+                    return (block.names[head],)
                 block = block.parent
             if head in draft.child_names:
                 break  # A nested function or class, which is an entity.
             if draft.type != "class" and head in draft.names:
-                return {"is_local": True, "local_type": draft.names[head]}
+                return (draft.names[head],)
             block = draft.block
             draft = draft.parent
-        return {"is_local": False}
+        return None
 
 
 Visitor = Callable[[Node, Scope], Iterable[tuple[Node, Scope]] | None]

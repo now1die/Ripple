@@ -3,6 +3,8 @@ tree-sitter-python
 tree-sitter-javascript
 tree-sitter-typescript
 tree-sitter-html
+tree-sitter-java
+tree-sitter-go
 tree-sitter-bash
 pytest
 pytest-cov>=5,<8
