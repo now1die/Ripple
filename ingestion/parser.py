@@ -57,6 +57,8 @@ _GRAMMARS: dict[str, tuple[str, str]] = {
     "rust": ("tree_sitter_rust", "language"),
     "swift": ("tree_sitter_swift", "language"),
     "ruby": ("tree_sitter_ruby", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
     "shell": ("tree_sitter_bash", "language"),
 }
 
@@ -103,13 +105,16 @@ def _collect_syntax_errors(root_node: Node, source: bytes) -> tuple[SyntaxErrorI
     return tuple(errors)
 
 
-def parse_source(source: str | bytes, language: str = "python") -> ParseResult:
+def parse_source(
+    source: str | bytes, language: str = "python", original: bytes | None = None
+) -> ParseResult:
     """Parse source and report Tree-sitter syntax errors.
 
     Error line and column positions are zero-based; columns count UTF-8 bytes,
     matching Tree-sitter's points. ``source_range`` contains the original
     bytes covered by the ERROR or MISSING node (empty for a missing node).
-    ``language`` is a name used by ``language_detector``.
+    ``language`` is a name used by ``language_detector``. If ``source`` was changed
+    before parsing, ``original`` is the unchanged code, with the same length.
     """
     if language not in _GRAMMARS:
         raise UnsupportedLanguageError(
@@ -121,7 +126,7 @@ def parse_source(source: str | bytes, language: str = "python") -> ParseResult:
     parser = Parser(_grammar(language))
     tree = parser.parse(source_bytes)
     root_node = tree.root_node
-    errors = _collect_syntax_errors(root_node, source_bytes)
+    errors = _collect_syntax_errors(root_node, original or source_bytes)
     has_error = root_node.has_error
 
     return ParseResult(

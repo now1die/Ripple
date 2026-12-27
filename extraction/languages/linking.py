@@ -380,14 +380,27 @@ class Linker:
         self._depth += 1
         try:
             found = self.call_candidates(file, entity, path, False, None, "call") or ()
-            found = self.choose(file, unique(found))
-            if len(found) != 1 or not isinstance(found[0], CodeEntity):
+            targets = self.narrow(
+                file,
+                [
+                    item
+                    for item in self.choose(file, unique(found))
+                    if isinstance(item, CodeEntity)
+                ],
+            )
+            results = []
+            for target in targets[:10]:
+                if target.type == "class":
+                    results.append(self.parts_of(target))
+                else:
+                    returns = target.attributes.get("returns")
+                    results.append(
+                        self.resolve_type(self.file_of[target.id], target, returns)
+                    )
+            # Overloads are fine if they all return the same type.
+            if not results or any(item != results[0] for item in results):
                 return ()
-            [target] = found
-            if target.type == "class":
-                return self.parts_of(target)
-            returns = target.attributes.get("returns")
-            return self.resolve_type(self.file_of[target.id], target, returns)
+            return results[0]
         finally:
             self._depth -= 1
 
@@ -536,7 +549,11 @@ class Linker:
             and self._can_use(file, symbol)
             and self.matches(symbol, attributes)
         ]
-        return self.one(candidates)
+        return self.one(self.narrow(file, candidates))
+
+    def narrow(self, file: SourceFile, candidates: list[CodeEntity]) -> list[CodeEntity]:
+        """Choose between functions that all fit a call."""
+        return candidates
 
     def one(self, candidates: list[CodeEntity]) -> tuple[CodeEntity | None, ResolutionStatus]:
         if len(candidates) == 1:

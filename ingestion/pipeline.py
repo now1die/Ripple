@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -97,9 +99,75 @@ class RepositoryAnalysisResult:
         )
 
 
+_INCLUDE = re.compile(rb"^[ \t]*#[ \t]*include[ \t]*[<\"]([^>\"\n]+)[>\"]", re.MULTILINE)
+_CPP_SYNTAX = re.compile(
+    rb"^\s*(?:class\s+\w+|namespace\b|template\s*<|using\s+\w|(?:public|private|protected)\s*:)",
+    re.MULTILINE,
+)
+_OBJECTIVE_C = re.compile(rb"^\s*(?:@interface|@protocol|#\s*import\b)", re.MULTILINE)
+
+
 def detect_header_languages(contents: Mapping[str, bytes]) -> dict[str, LanguageDetection]:
-    """Return the language of ``.h`` files, which can be C or C++."""
-    return {}
+    """Return the language of ``.h`` files, which can be C or C++.
+
+    A header has the language of the files that include it, directly or through other
+    headers. If those are of both languages, or there are none, C++ syntax decides.
+    Headers that stay undecided are not in the result.
+    """
+    headers = {path for path in contents if path.lower().endswith(".h")}
+    if not headers:
+        return {}
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for path in headers:
+        by_name[path.rpartition("/")[2]].append(path)
+
+    known: dict[str, set[str]] = {}
+
+    def included(path: str) -> set[str]:
+        if path in known:
+            return known[path]
+        found: set[str] = set()
+        for item in _INCLUDE.findall(contents[path]):
+            name = re.sub(r"^(\.{1,2}/)+", "", item.decode("utf-8", "replace"))
+            found.update(
+                header
+                for header in by_name.get(name.rpartition("/")[2], ())
+                if f"/{header}".endswith(f"/{name}")
+            )
+        known[path] = found
+        return found
+
+    languages: dict[str, set[str]] = defaultdict(set)
+    sources = set()
+    for path in contents:
+        language = detect_language(path).language
+        if language not in {"c", "cpp"}:
+            continue
+        sources.add(language)
+        seen: set[str] = set()
+        queue = [path]
+        while queue:
+            for header in included(queue.pop()) - seen:
+                seen.add(header)
+                languages[header].add(language)
+                queue.append(header)
+
+    decided = {}
+    for path in headers:
+        content = contents[path]
+        if _OBJECTIVE_C.search(content):
+            continue
+        found = languages[path] or sources
+        if len(found) != 1:
+            # C++ parts of a C header are inside "#ifdef __cplusplus".
+            plain = b"__cplusplus" not in content
+            if plain and _CPP_SYNTAX.search(content):
+                found = {"cpp"}
+            elif found:
+                found = {"c"}
+        if len(found) == 1:
+            decided[path] = LanguageDetection(next(iter(found)), "source", "c-or-cpp-header")
+    return decided
 
 
 def _analyze_file(
@@ -217,11 +285,12 @@ def _analyze_snapshot(
     base_commit_hash: str,
     snapshot_provenance: dict[str, object] | None = None,
 ) -> RepositoryAnalysisResult:
+    headers = detect_header_languages(snapshot.files)
     analyzed_files = tuple(
         _analyze_file(
             file_path,
             content,
-            detect_language(file_path),
+            headers.get(file_path) or detect_language(file_path),
         )
         for file_path, content in snapshot.files.items()
     )

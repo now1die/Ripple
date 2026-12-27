@@ -153,8 +153,16 @@ class _Pending:
 class Builder:
     """Collects one file. ``root_name`` is the full name that the file's code starts with."""
 
-    def __init__(self, result: ParseResult, file_path: str, root_name: str = "") -> None:
+    def __init__(
+        self,
+        result: ParseResult,
+        file_path: str,
+        root_name: str = "",
+        source: bytes | None = None,
+    ) -> None:
         self.result = result
+        # The real code, if the parser was given a changed copy of the same length.
+        self.source = source
         self.file_path = _normalize_file_path(file_path)
         path = PurePosixPath(self.file_path)
         name = path.stem or path.name or self.file_path
@@ -229,8 +237,9 @@ class Builder:
         ``lookup_name`` is how code refers to it, if that is not only its name.
         """
         path = f"{owner}.{name}" if owner else name
+        lookup_path = f"{owner}.{lookup_name or name}" if owner else lookup_name or name
         qualified_name = f"{scope.qualified_name}.{path}"
-        full_name = scope.join(lookup_name or path)
+        full_name = scope.join(lookup_path)
         values: dict[str, object] = {
             "language": self.result.language,
             "kind": kind,
@@ -362,6 +371,11 @@ class Builder:
 
     # Result
 
+    def source_of(self, node: Node) -> bytes:
+        if self.source is not None:
+            return self.source[node.start_byte : node.end_byte]
+        return node.text or b""
+
     def finish(self) -> ExtractionResult:
         occurrences: dict[tuple[str, str], int] = {}
         types_here: dict[str, list[Draft]] = {}
@@ -401,7 +415,7 @@ class Builder:
                     **location,
                     attributes=attributes,
                     resolution_status=status,
-                    source_range=node.text or b"",
+                    source_range=self.source_of(node),
                 ),
             )
 
@@ -436,6 +450,8 @@ class Builder:
                 attributes=draft.attributes,
                 occurrence_index=index,
             )
+            if self.source is not None:
+                draft.entity = replace(draft.entity, source_range=self.source_of(draft.node))
         for draft in self._drafts[1:]:
             # A method can come before its type, so this needs every entity's ID.
             draft.attributes["parent_entity_id"] = draft.parent.entity.id
@@ -457,7 +473,7 @@ class Builder:
                     source.attributes["base_names"].append(attributes["base_name"])
             if item.type == "CALLS":
                 attributes = {
-                    "call_expression": text(item.node),
+                    "call_expression": self.source_of(item.node).decode("utf-8", "replace"),
                     **attributes,
                     **self._local_variable(item),
                     "enclosing_entity_id": item.draft.entity.id,
