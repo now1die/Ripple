@@ -2,6 +2,8 @@ tree-sitter
 tree-sitter-python
 tree-sitter-javascript
 tree-sitter-typescript
+tree-sitter-html
+tree-sitter-bash
 pytest
 pytest-cov>=5,<8
 jsonschema>=4.21,<5

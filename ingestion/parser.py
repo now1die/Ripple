@@ -48,6 +48,8 @@ _GRAMMARS: dict[str, tuple[str, str]] = {
     "jsx": ("tree_sitter_javascript", "language"),
     "typescript": ("tree_sitter_typescript", "language_typescript"),
     "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "html": ("tree_sitter_html", "language"),
+    "shell": ("tree_sitter_bash", "language"),
 }
 
 

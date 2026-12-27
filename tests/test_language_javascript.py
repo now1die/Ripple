@@ -170,6 +170,12 @@ def test_two_definitions_are_ambiguous() -> None:
     assert result.calls("use.js") == {"f": "ambiguous"}
 
 
+def test_two_classes_with_one_name_are_ambiguous() -> None:
+    result = analyze({"a.js": "class A {}\nclass A {}\nclass B extends A {}\nnew A();"})
+    assert result.calls("a.js") == {"A": "ambiguous"}
+    assert result.bases("a.js") == {"B < A": "ambiguous"}
+
+
 def test_circular_exports_end() -> None:
     result = analyze(
         {

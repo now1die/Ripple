@@ -176,6 +176,13 @@ class Linker:
         """Return a type and its other parts, such as a C# partial class."""
         return (entity,)
 
+    def is_one_type(self, candidates: list[CodeEntity]) -> bool:
+        """Say whether all candidates are parts of the same type."""
+        if any(item.type != "class" for item in candidates):
+            return False
+        parts = {item.id for item in self.parts_of(candidates[0])}
+        return parts.issuperset(item.id for item in candidates)
+
     def member(
         self,
         classes: Iterable[Symbol],
@@ -278,8 +285,8 @@ class Linker:
         classes = [item for item in found if isinstance(item, CodeEntity) and item.type == "class"]
         if len(classes) == 1:
             return self.parts_of(classes[0])
-        if classes and set(self.parts_of(classes[0])) >= set(classes):
-            return tuple(classes)
+        if classes and self.is_one_type(classes):
+            return self.parts_of(classes[0])
         return ()
 
     def field_type(self, classes: tuple[CodeEntity, ...], name: str) -> tuple[CodeEntity, ...] | None:
@@ -402,9 +409,8 @@ class Linker:
     def one(self, candidates: list[CodeEntity]) -> tuple[CodeEntity | None, ResolutionStatus]:
         if len(candidates) == 1:
             return candidates[0], "resolved"
-        if candidates and candidates[0].type == "class":
-            if set(self.parts_of(candidates[0])) >= set(candidates):
-                return candidates[0], "resolved"
+        if candidates and self.is_one_type(candidates):
+            return candidates[0], "resolved"
         return None, "ambiguous" if candidates else "unresolved"
 
     # Result
