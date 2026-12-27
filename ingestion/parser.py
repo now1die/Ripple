@@ -54,6 +54,9 @@ _GRAMMARS: dict[str, tuple[str, str]] = {
     "kotlin": ("tree_sitter_kotlin", "language"),
     "csharp": ("tree_sitter_c_sharp", "language"),
     "php": ("tree_sitter_php", "language_php"),
+    "rust": ("tree_sitter_rust", "language"),
+    "swift": ("tree_sitter_swift", "language"),
+    "ruby": ("tree_sitter_ruby", "language"),
     "shell": ("tree_sitter_bash", "language"),
 }
 

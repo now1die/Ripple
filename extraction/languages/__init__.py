@@ -15,8 +15,11 @@ from extraction.languages.javascript import JavaScriptAdapter
 from extraction.languages.jvm import JvmAdapter
 from extraction.languages.php import PhpAdapter
 from extraction.languages.python import PythonAdapter
+from extraction.languages.ruby import RubyAdapter
+from extraction.languages.rust import RustAdapter
 from extraction.languages.shell import ShellAdapter
 from extraction.languages.styles import StyleAdapter
+from extraction.languages.swift import SwiftAdapter
 
 ADAPTERS: tuple[LanguageAdapter, ...] = (
     PythonAdapter(),
@@ -28,6 +31,9 @@ ADAPTERS: tuple[LanguageAdapter, ...] = (
     GoAdapter(),
     CSharpAdapter(),
     PhpAdapter(),
+    RustAdapter(),
+    SwiftAdapter(),
+    RubyAdapter(),
 )
 
 _ADAPTER_OF = {

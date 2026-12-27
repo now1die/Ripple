@@ -146,6 +146,8 @@ class _Pending:
     node: Node
     attributes: dict[str, object]
     block: Block | None
+    only_if_declared: bool = False
+    owner: str | None = None
 
 
 class Builder:
@@ -299,6 +301,23 @@ class Builder:
         scope.draft.attributes["base_names"].append(base)
         self._add("INHERITS", scope, node, {"base_name": base, **attributes})
 
+    def add_outside_base(
+        self, node: Node, scope: Scope, owner: str, name: str, kind: str = "implements"
+    ) -> None:
+        """Report a base type that is declared outside the type ``owner``.
+
+        If ``owner`` is in another file, the linker finds it.
+        """
+        base, owner_name = type_name(name), type_name(owner)
+        if base is not None and owner_name is not None:
+            self._add(
+                "INHERITS",
+                scope,
+                node,
+                {"base_name": base, "inheritance_kind": kind, "owner": owner_name},
+            )
+            self._pending[-1].owner = scope.join(owner_name)
+
     def add_call(
         self,
         node: Node,
@@ -307,8 +326,14 @@ class Builder:
         argument_count: int | None,
         category: str = "call",
         path: list[str] | None = None,
+        only_if_declared: bool = False,
+        **attributes: object,
     ) -> None:
-        """Report a call. ``path`` overrides how the callee's name is split."""
+        """Report a call. ``path`` overrides how the callee's name is split.
+
+        ``only_if_declared`` is for names that may also be something else: they count
+        as calls only if the file has a function with that name.
+        """
         path = path or split_name(callee)
         self._add(
             "CALLS",
@@ -319,8 +344,10 @@ class Builder:
                 "call_category": category if path else "dynamic",
                 "target_path": ".".join(path) if path else None,
                 "argument_count": argument_count,
+                **attributes,
             },
         )
+        self._pending[-1].only_if_declared = only_if_declared
 
     def _add(
         self,
@@ -414,8 +441,20 @@ class Builder:
             draft.attributes["parent_entity_id"] = draft.parent.entity.id
             add("CONTAINS", draft.parent, draft, draft.node, {"child_type": draft.type})
 
+        callables = {draft.name for draft in self._drafts if draft.type in {"function", "method"}}
         for item in self._pending:
             attributes = item.attributes
+            source = item.draft
+            if item.only_if_declared:
+                name = str(attributes["target_path"])
+                if name not in callables or self._variable(item, name) is not None:
+                    continue
+            if item.owner is not None and (found := types_here.get(item.owner)):
+                source = found[0]
+                attributes = {**attributes}
+                del attributes["owner"]
+                if attributes["base_name"] not in source.attributes["base_names"]:
+                    source.attributes["base_names"].append(attributes["base_name"])
             if item.type == "CALLS":
                 attributes = {
                     "call_expression": text(item.node),
@@ -424,7 +463,7 @@ class Builder:
                     "enclosing_entity_id": item.draft.entity.id,
                     "enclosing_qualified_name": item.draft.qualified_name,
                 }
-            add(item.type, item.draft, None, item.node, attributes)
+            add(item.type, source, None, item.node, attributes)
 
         return ExtractionResult(
             entities=tuple(draft.entity for draft in self._drafts),

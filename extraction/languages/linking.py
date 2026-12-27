@@ -116,6 +116,8 @@ class Linker:
         self.extensions: dict[str, list[CodeEntity]] = defaultdict(list)
         self._depth = 0
         self.bases: dict[str, list[tuple[str, Found]]] = defaultdict(list)
+        # The types of methods that are written away from their type.
+        self.owners: dict[str, tuple[CodeEntity, ...]] = {}
         for file in self.files.values():
             for entity in file.result.entities:
                 self.entities[entity.id] = entity
@@ -128,7 +130,13 @@ class Linker:
                 parent = entity.attributes.get("parent_entity_id")
                 if isinstance(parent, str) and "owner" not in entity.attributes:
                     self.children[parent][lookup_name(entity)].append(entity)
-                self._add_package(full_name(entity).rpartition(".")[0])
+                around = full_name(entity)
+                if owner := entity.attributes.get("owner"):
+                    # The owner is a type, even if it is not in this repository.
+                    around = around.removesuffix(f"{owner}.{lookup_name(entity)}").rstrip(".")
+                    self._add_package(around)
+                else:
+                    self._add_package(around.rpartition(".")[0])
             self._add_package(file.package)
 
     def _add_package(self, name: str) -> None:
@@ -218,7 +226,9 @@ class Linker:
                 found.append(self.parts_of(entity))
             elif "owner" in entity.attributes:
                 owner = self.by_full_name.get(full_name(entity).rpartition(".")[0], ())
-                classes = tuple(item for item in owner if item.type == "class")
+                classes = self.owners.get(entity.id) or tuple(
+                    item for item in owner if item.type == "class"
+                )
                 if classes := self.choose(self.file_of[entity.id], classes):
                     found.append(classes)
             parent = entity.attributes.get("parent_entity_id")
@@ -277,10 +287,12 @@ class Linker:
                     if result is not None:
                         hidden |= not result
                         candidates.extend(result)
+            # If an unknown base type had the same member, the code would not compile.
+            # Mixins are different: the last one wins.
+            if candidates and not (hidden and order == 0):
+                return unique(candidates)
             if hidden:
                 return HIDDEN
-            if candidates:
-                return unique(candidates)
         return None
 
     def lookup(
@@ -485,7 +497,9 @@ class Linker:
             or not self.file_of[target.id].module.attributes.get("is_test_code")
         )
 
-    def _fits(self, candidate: Symbol, count: int | None) -> bool:
+    def matches(self, candidate: Symbol, attributes: Mapping[str, object]) -> bool:
+        """Say whether the arguments of a call can belong to the candidate."""
+        count = attributes.get("argument_count")
         if (
             not self.checks_arguments
             or count is None
@@ -520,7 +534,7 @@ class Linker:
             if isinstance(symbol, CodeEntity)
             and symbol.type != "module"
             and self._can_use(file, symbol)
-            and self._fits(symbol, item.attributes.get("argument_count"))
+            and self.matches(symbol, attributes)
         ]
         return self.one(candidates)
 
@@ -542,7 +556,7 @@ class Linker:
                     updated[file.path].extend(self._linked_import(file, item))
         self.after_imports()
 
-        inherits: dict[str, tuple[CodeEntity | None, ResolutionStatus]] = {}
+        inherits: dict[str, Relationship] = {}
         self._link_bases(inherits)
 
         for file in self.files.values():
@@ -553,7 +567,8 @@ class Linker:
                         _linked(item, *self.resolve_call(file, source, item))
                     )
                 elif item.type == "INHERITS":
-                    updated[file.path].append(_linked(item, *inherits[item.id]))
+                    if item.id in inherits:
+                        updated[file.path].append(inherits[item.id])
                 elif item.type == "CONTAINS":
                     updated[file.path].append(item)
         return {
@@ -579,19 +594,25 @@ class Linker:
     def after_imports(self) -> None:
         """Run when the names that every file imports are known."""
 
-    def _link_bases(
-        self, inherits: dict[str, tuple[CodeEntity | None, ResolutionStatus]]
-    ) -> None:
+    def _link_bases(self, inherits: dict[str, Relationship]) -> None:
         for file in self.files.values():
             for item in file.result.relationships:
                 if item.type != "INHERITS":
                     continue
                 source = self.entities[item.source_entity_id]
+                scope, outside, changed = source, True, False
+                if owner := item.attributes.get("owner"):
+                    # The type is in another file than this statement about it.
+                    types = self.resolve_type(file, source, str(owner))
+                    if not types:
+                        continue
+                    source, outside, changed = types[0], False, True
+                    item = replace(item, source_entity_id=source.id)
                 path = str(item.attributes["base_name"]).split(".")
                 if item.attributes.get("is_absolute"):
                     path = ["global", *path]
                 # A class is not its own base, even if the names are the same.
-                found = self.resolve_name(file, source, path, outside=True) or ()
+                found = self.resolve_name(file, scope, path, outside) or ()
                 candidates = [
                     symbol
                     for symbol in found
@@ -600,7 +621,7 @@ class Linker:
                     and symbol.id != source.id
                 ]
                 target, status = self.one(candidates)
-                inherits[item.id] = target, status
+                inherits[item.id] = _linked(item, target, status, changed)
                 kind = str(item.attributes["inheritance_kind"])
                 self.bases[source.id].append(
                     (kind, self.parts_of(target) if target is not None else HIDDEN)
