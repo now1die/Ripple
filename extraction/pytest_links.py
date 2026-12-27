@@ -608,6 +608,7 @@ def build_test_facts(
             "name": entity.name,
             "qualified_name": entity.qualified_name,
             "test_id": pytest_id,
+            "language": entity.attributes.get("language", "python"),
             "framework": framework,
             "file_path": entity.file_path,
             "start_line": entity.start_line,

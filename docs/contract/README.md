@@ -266,7 +266,7 @@ added languages other than Python and these graph properties; export older files
 
 | Property | On | Meaning |
 |---|---|---|
-| `language` | Module, Class, Function, Method | A name from the language detection, such as `typescript` |
+| `language` | Module, Class, Function, Method, Test | A name from the language detection, such as `typescript` |
 | `kind` | Module, Class, Function, Method | What the language calls it. A `Class` node can be an `interface`, `struct`, `trait`, `enum` or `type` |
 | `ecosystem` | ExternalModule | Where the module comes from, such as `python`, `npm` or `jvm` |
 | `framework` | Test | Such as `pytest`, `junit` or `rspec` |
