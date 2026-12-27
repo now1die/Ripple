@@ -375,3 +375,28 @@ def test_links_to_deleted_code_close_even_if_tests_were_not_collected(
     assert history.facts_at(name, "a" * 40) == _facts(first)
     assert history.facts_at(name, "b" * 40).edges == {to_kept.uid, modifies.uid}
     assert queries.related(name, deleted.uid, "TESTS", incoming=True) == []
+
+
+def test_an_older_program_cannot_replace_a_newer_graph(
+    tmp_path: Path,
+    store: GraphStore,
+    history: SnapshotHistory,
+    driver: neo4j.Driver,
+    name: str,
+) -> None:
+    path = tmp_path / "r"
+    first = _snapshot(path, {"a.py": "def f(): pass\n"}, name)
+    store_snapshot(first, path, store)
+    before = history.facts_at(name, first.commit_hash)
+    # "1.10" is newer than "1.5", though it sorts before it as text.
+    driver.execute_query(
+        "MATCH (:Repository {uid: $name})-[:HAS_COMMIT]->(c) SET c.schema_version = '1.10'",
+        name=name,
+    )
+    second = _snapshot(path, {"a.py": ""}, name)
+
+    with pytest.raises(GraphStoreError, match="schema version 1.10"):
+        store_snapshot(second, path, store)
+
+    assert history.facts_at(name, first.commit_hash) == before
+    assert len(history.commits(name)) == 1
