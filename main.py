@@ -7,6 +7,7 @@ import sys
 from collections import Counter
 from collections.abc import Sequence
 
+from extraction.secret_redaction import redact_text
 from ingestion.pipeline import RepositoryAnalysisError, analyze_repository
 from ingestion.repository_loader import RepositoryLoadError
 
@@ -37,8 +38,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for extraction in result.extraction_results
     )
     files_with_syntax_errors = sum(
-        extraction.parse_status.has_error
-        for extraction in result.extraction_results
+        file.extraction_result.parse_status.has_error and file.failure is None
+        for file in result.analyzed_files
     )
 
     print(f"Commit: {result.commit_hash}")
@@ -49,6 +50,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Entities: {entity_count}")
     print(f"Relationships: {relationship_count}")
     print(f"Files with syntax errors: {files_with_syntax_errors}")
+    if result.failed_files:
+        print(f"Files that could not be analyzed: {len(result.failed_files)}")
+        for file in result.failed_files:
+            print(f"  {file.file_path}: {redact_text(str(file.failure))}")
     return 0
 
 

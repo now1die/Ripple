@@ -227,6 +227,7 @@ def _make_entity(
     node: Node,
     attributes: dict[str, object],
     occurrence_index: int,
+    signature: list[object] | None = None,
 ) -> CodeEntity:
     location = _location(node)
     entity_id = _stable_id(
@@ -236,6 +237,7 @@ def _make_entity(
             entity_type,
             qualified_name,
             occurrence_index,
+            *(signature or ()),
         ],
     )
     return CodeEntity(
@@ -459,7 +461,8 @@ def extract_code_entities(
     bases remain unresolved for repository-level resolution. Entity IDs use
     file path, type, qualified name, and an occurrence index for duplicate
     identities. That index is assigned in source traversal order, so inserting
-    a preceding duplicate can change the IDs of later duplicates.
+    a preceding duplicate can change the IDs of later duplicates. (The builder for
+    other languages adds a signature for those.)
     """
     if parse_result.language != "python":
         raise ValueError(

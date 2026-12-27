@@ -808,28 +808,15 @@ class _CLinker(Linker):
             or self.can_see(file, item)
         )
 
-    def member(
-        self,
-        classes: Iterable[Symbol],
-        name: str,
-        *,
-        inherited_only: bool = False,
-        seen: frozenset[str] = frozenset(),
-    ) -> Found:
-        classes = [item for item in classes if isinstance(item, CodeEntity)]
-        if not inherited_only and classes:
-            # Other programs in the repository can have a class with the same name.
-            homes = {self.file_of[item.id].path for item in classes}
-            own = tuple(
-                child
-                for full in dict.fromkeys(full_name(item) for item in classes)
-                for child in self.by_full_name.get(f"{full}.{name}", ())
-                if not homes.isdisjoint(self.reached(self.file_of[child.id].path))
-            )
-            if own:
-                return own
-            inherited_only = True
-        return super().member(classes, name, inherited_only=inherited_only, seen=seen)
+    def own_members(self, classes: tuple[CodeEntity, ...], name: str) -> tuple[Symbol, ...]:
+        # Other programs in the repository can have a class with the same name.
+        homes = {self.file_of[item.id].path for item in classes}
+        return tuple(
+            child
+            for full in dict.fromkeys(full_name(item) for item in classes)
+            for child in self.by_full_name.get(f"{full}.{name}", ())
+            if not homes.isdisjoint(self.reached(self.file_of[child.id].path))
+        )
 
     def visible(self, file: SourceFile, entity: CodeEntity, name: str) -> Found:
         prefix = full_name(entity)

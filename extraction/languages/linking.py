@@ -86,6 +86,10 @@ def unique(entities: Iterable[Symbol]) -> tuple[Symbol, ...]:
     )
 
 
+def _key(classes: Iterable[Symbol]) -> tuple[str, ...]:
+    return tuple(item.id for item in classes if isinstance(item, CodeEntity))
+
+
 class Linker:
     """Links the files of one group of languages."""
 
@@ -116,6 +120,9 @@ class Linker:
         self.extensions: dict[str, list[CodeEntity]] = defaultdict(list)
         self._depth = 0
         self.bases: dict[str, list[tuple[str, Found]]] = defaultdict(list)
+        # Name -> type -> member, kept once all base types are known.
+        self._bases_are_known = False
+        self._members: dict[str, dict[tuple[str, ...], Found]] = defaultdict(dict)
         # The types of methods that are written away from their type.
         self.owners: dict[str, tuple[CodeEntity, ...]] = {}
         for file in self.files.values():
@@ -249,27 +256,62 @@ class Linker:
         parts = {item.id for item in self.parts_of(candidates[0])}
         return parts.issuperset(item.id for item in candidates)
 
+    def own_members(self, classes: tuple[CodeEntity, ...], name: str) -> tuple[Symbol, ...]:
+        """Return the members that a type declares itself."""
+        own = [
+            child
+            for full in dict.fromkeys(full_name(item) for item in classes)
+            for child in self.by_full_name.get(f"{full}.{name}", ())
+        ]
+        return self.choose(self.file_of[classes[0].id], tuple(own)) if own else ()
+
+    def missing_member(self, classes: Iterable[CodeEntity]) -> Found:
+        """Return the result for a member that no known type has."""
+        return None
+
     def member(
-        self,
-        classes: Iterable[Symbol],
-        name: str,
-        *,
-        inherited_only: bool = False,
-        seen: frozenset[str] = frozenset(),
+        self, classes: Iterable[Symbol], name: str, *, inherited_only: bool = False
     ) -> Found:
         """Look up a member of a type, then of its base types."""
-        classes = [item for item in classes if isinstance(item, CodeEntity)]
-        if not inherited_only:
-            own = [
-                child
-                for full in dict.fromkeys(full_name(item) for item in classes)
-                for child in self.by_full_name.get(f"{full}.{name}", ())
-            ]
-            if own and classes:
-                own = self.choose(self.file_of[classes[0].id], tuple(own))
-            if own:
-                return tuple(own)
-        seen |= {item.id for item in classes}
+        start = tuple(item for item in classes if isinstance(item, CodeEntity))
+        if not start:
+            return None
+        if not inherited_only and (own := self.own_members(start, name)):
+            return own
+        # Every type is looked at once, bases first, so that neither long chains nor
+        # many paths to the same base are a problem.
+        found = self._members[name] if self._bases_are_known else {}
+        first = _key(start)
+        if inherited_only:
+            first = ("inherited", *first)
+        stack = [(first, start, False)]
+        active: set[tuple[str, ...]] = set()
+        while stack:
+            key, current, is_ready = stack.pop()
+            if is_ready:
+                active.discard(key)
+                found[key] = self._inherited(current, found)
+                if found[key] is None:
+                    found[key] = self.missing_member(current)
+                continue
+            if key in found or key in active:
+                continue
+            if key != first and (own := self.own_members(current, name)):
+                found[key] = own
+                continue
+            active.add(key)
+            stack.append((key, current, True))
+            for item in current:
+                for _, targets in self.bases[item.id]:
+                    bases = tuple(base for base in targets or () if isinstance(base, CodeEntity))
+                    if bases:
+                        stack.append((_key(bases), bases, False))
+        return found[first]
+
+    def _inherited(
+        self, classes: tuple[CodeEntity, ...], found: Mapping[tuple[str, ...], Found]
+    ) -> Found:
+        """Choose between what the direct bases have, which is already in ``found``."""
         # A class method wins over an interface method with the same name.
         for order in range(3):
             hidden = False
@@ -281,9 +323,8 @@ class Linker:
                     if not targets:
                         hidden = True
                         continue
-                    if any(target.id in seen for target in targets if isinstance(target, CodeEntity)):
-                        continue
-                    result = self.member(targets, name, seen=seen)
+                    # It is missing if the types extend each other in a circle.
+                    result = found.get(_key(targets))
                     if result is not None:
                         hidden |= not result
                         candidates.extend(result)
@@ -540,10 +581,16 @@ class Linker:
             bool(attributes["is_local"]),
             attributes.get("local_type"),
             str(attributes["call_category"]),
-        ) or ()
+        )
+        return self.choose_call(file, found, attributes)
+
+    def choose_call(
+        self, file: SourceFile, found: Found, attributes: Mapping[str, object]
+    ) -> tuple[CodeEntity | None, ResolutionStatus]:
+        """Return the one candidate that a call can mean, if there is only one."""
         candidates = [
             symbol
-            for symbol in self.choose(file, unique(found))
+            for symbol in self.choose(file, unique(found or ()))
             if isinstance(symbol, CodeEntity)
             and symbol.type != "module"
             and self._can_use(file, symbol)
@@ -575,6 +622,7 @@ class Linker:
 
         inherits: dict[str, Relationship] = {}
         self._link_bases(inherits)
+        self._bases_are_known = True
 
         for file in self.files.values():
             for item in file.result.relationships:

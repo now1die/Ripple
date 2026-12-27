@@ -179,15 +179,19 @@ class _StyleLinker(Linker):
         return found, unknown
 
     def visible(self, file: SourceFile, entity: CodeEntity, name: str) -> Found:
-        found, unknown = self.offered(
-            file.module, name, set(), {"import", "use"}
-        )
+        try:
+            found, unknown = self.offered(file.module, name, set(), {"import", "use"})
+        except RecursionError:
+            return HIDDEN  # A very long chain of files.
         if found:
             return tuple({item.id: item for item in found}.values())
         return HIDDEN if unknown else None
 
     def module_member(self, module: CodeEntity, name: str) -> Found:
-        return tuple(self.offered(module, name, set(), {"import", "forward"})[0]) or None
+        try:
+            return tuple(self.offered(module, name, set(), {"import", "forward"})[0]) or None
+        except RecursionError:
+            return HIDDEN
 
     def link(self) -> dict[str, ExtractionResult]:
         # File -> what it opens by "@import", "@use ... as *" and "@forward".

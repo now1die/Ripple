@@ -8,7 +8,12 @@ from collections.abc import Iterable, Mapping
 
 from tree_sitter import Node
 
-from extraction.ast_extractor import CodeEntity, ExtractionResult, Relationship
+from extraction.ast_extractor import (
+    CodeEntity,
+    ExtractionResult,
+    Relationship,
+    ResolutionStatus,
+)
 from extraction.languages.base import Project
 from extraction.languages.builder import (
     Builder,
@@ -17,6 +22,7 @@ from extraction.languages.builder import (
     decorator,
     has_token,
     parameter,
+    split_name,
     text,
     type_name,
     walk,
@@ -45,6 +51,15 @@ _JAVA_CLASSES = {
 
 
 _SOURCE_ROOT = re.compile(r"(?:.*/)?src/[^/]+/(?:java|kotlin)(?=/)")
+# In their blocks, names belong to the value first: "cart.apply { add() }".
+_SCOPE_FUNCTIONS = {"apply", "run", "with"}
+# The same for a library object. Only these names are likely to be meant for it.
+_COLLECTION_BUILDERS = {"buildString", "buildList", "buildSet", "buildMap"}
+_COLLECTION_METHODS = {
+    "add", "addAll", "append", "appendLine", "clear", "insert", "put", "putAll", "remove",
+}
+# The type A in "A.() -> Unit".
+_BLOCK_RECEIVER = re.compile(r"[\s(]*(?:suspend\b[\s(]*)?(?P<type>[\w.]+(?:<.*>)?\??)\s*\.\s*\(", re.DOTALL)
 _KOTLIN_TYPES = ("user_type", "nullable_type", "function_type", "parenthesized_type")
 
 
@@ -235,6 +250,11 @@ class _JavaExtractor:
 
 
 class _KotlinExtractor(_JavaExtractor):
+    def __init__(self, builder: Builder, is_test_code: bool) -> None:
+        super().__init__(builder, is_test_code)
+        # What the names in a block may belong to, by the ID of the block's node.
+        self.block_receivers: dict[int, dict[str, str | None]] = {}
+
     def extract(self, root: Node) -> None:
         header = next(children(root, "package_header"), None)
         if header is not None:
@@ -365,7 +385,10 @@ class _KotlinExtractor(_JavaExtractor):
                 for parameters in children(node, "lambda_parameters")
                 for item in self.variables(parameters)
             ]
-            inner = self.builder.anonymous(scope, names or ["it"])
+            receiver = self.block_receivers.pop(node.id, None)
+            if not names and (receiver is None or "callee" in receiver):
+                names = ["it"]
+            inner = self.builder.anonymous(scope, names, receiver=receiver)
             return [(child, inner) for child in children(node) if child.type != "lambda_parameters"]
         elif kind == "anonymous_function":
             inner = self.builder.anonymous(scope)
@@ -426,8 +449,36 @@ class _KotlinExtractor(_JavaExtractor):
                 )
             elif item.type == "annotated_lambda":
                 count += 1
+        blocks = [
+            block
+            for item in arguments
+            for holder in [item, *children(item, "value_argument")]
+            for block in children(holder, "lambda_literal")
+        ]
+        if blocks and (receiver := self.block_receiver(callee, arguments)):
+            self.block_receivers |= {block.id: receiver for block in blocks}
         self.builder.add_call(node, scope, self.callee(callee), count if is_countable else None)
         return [(callee, scope), *((item, scope) for item in arguments)]
+
+    def block_receiver(
+        self, callee: Node, arguments: list[Node]
+    ) -> dict[str, str | None] | None:
+        """Say what the names in a block belong to that is passed to ``callee``."""
+        name = self.callee(callee)
+        last = re.split(r"\W", name)[-1]
+        if last not in _SCOPE_FUNCTIONS:
+            return {"callee": ".".join(path)} if (path := split_name(name)) else None
+        value: Node | None = None
+        if callee.type == "navigation_expression":
+            value = callee.named_children[0]
+        elif last == "with":
+            values = next(children(arguments[0], "value_argument"), None) if arguments else None
+            value = values.named_children[-1] if values is not None else None
+        if value is None:
+            return None  # "run { ... }" without a value.
+        if path := split_name(self.callee(value)):
+            return {"path": ".".join(path)}
+        return {"type": self.value_type(value)}
 
     def visit_class(self, node: Node, scope: Scope) -> Iterable[tuple[Node, Scope]]:
         kind = "object" if node.type == "object_declaration" else "class"
@@ -584,6 +635,107 @@ class _JvmLinker(Linker):
         if not name[:1].isupper() and name in self.packages:
             return (Package(name),)  # A name written in full, such as com.x.Cart.
         return None
+
+    def resolve_call(
+        self, file: SourceFile, entity: CodeEntity, item: Relationship
+    ) -> tuple[CodeEntity | None, ResolutionStatus]:
+        path = str(item.attributes.get("target_path") or "").split(".")
+        receivers = item.attributes.get("block_receivers") or ()
+        if (
+            not receivers
+            or item.attributes["is_local"]
+            or path[0][:1].isupper()
+            or (len(path) == 1 and self.is_local_function(entity, path[0]))
+        ):
+            return super().resolve_call(file, entity, item)
+        is_this = path[0] == "this"
+        for position, receiver in enumerate(receivers):
+            others = receivers[position + 1 :]
+            types = self.types_of_receiver(file, entity, receiver, others, path[0])
+            if types is None:
+                continue  # An ordinary block.
+            if receiver.get("is_outside_class"):
+                # The class inside the block comes first.
+                if is_this:
+                    break
+                target, status = super().resolve_call(file, entity, item)
+                own = self.ancestors(self.enclosing_classes(entity)[0])
+                if target is None or target.attributes.get("parent_entity_id") in {
+                    known.id for known in own
+                }:
+                    return target, status
+                return None, "unresolved"
+            if not types:
+                return None, "unresolved"
+            found = self.member_at(file, types, path[1:] if is_this else path)
+            if found:
+                return self.choose_call(file, found, item.attributes)
+            if is_this or found is not None:
+                return None, "unresolved"
+        return super().resolve_call(file, entity, item)
+
+    def is_local_function(self, entity: CodeEntity, name: str) -> bool:
+        scope: CodeEntity | None = entity
+        while scope is not None and scope.type in {"function", "method"}:
+            if self.children[scope.id].get(name):
+                return True
+            scope = self.entities.get(str(scope.attributes.get("parent_entity_id")))
+        return False
+
+    def member_at(
+        self, file: SourceFile, types: tuple[CodeEntity, ...], path: list[str]
+    ) -> Found:
+        """Look up a member, or a member of a field, of the value of a block."""
+        for part in path[:-1]:
+            declared = self.field_type(types, part)
+            if declared is None:
+                return self.member(types, part) and HIDDEN
+            if not declared:
+                return HIDDEN
+            types = declared
+        found = self.member(types, path[-1])
+        return found or self.extension_methods(file, types, path[-1]) or found
+
+    def types_of_receiver(
+        self,
+        file: SourceFile,
+        entity: CodeEntity,
+        receiver: Mapping[str, object],
+        others: Iterable[Mapping[str, object]],
+        name: str,
+    ) -> tuple[CodeEntity, ...] | None:
+        """Return the type of the value that a block works on.
+
+        It is empty if the type is unknown, and None if the block has no such value.
+        """
+        is_local, local_type = bool(receiver["is_local"]), receiver.get("local_type")
+        if callee := receiver.get("callee"):
+            found = self.call_candidates(file, entity, str(callee), is_local, local_type, "call")
+            declared = [
+                (item, match["type"])
+                for item in found or ()
+                if isinstance(item, CodeEntity)
+                for value in item.attributes.get("parameters") or ()
+                if (match := _BLOCK_RECEIVER.match(str(value["type"] or "")))
+            ]
+            if declared:
+                function, written = declared[0]
+                return self.resolve_type(
+                    self.file_of[function.id], function, type_name(written)
+                )
+            is_builder = str(callee) in _COLLECTION_BUILDERS and name in _COLLECTION_METHODS
+            return () if not found and is_builder else None
+        path = str(receiver["target_path"]).split(".")
+        if (
+            not is_local
+            and not path[0][:1].isupper()
+            and any("callee" not in other for other in others)
+        ):
+            return ()  # It may itself be a member of the value of a block around it.
+        found, _ = self.receiver(file, entity, path, is_local, local_type)
+        return tuple(
+            item for item in found or () if isinstance(item, CodeEntity) and item.type == "class"
+        )
 
     def sees_extension(self, file: SourceFile, extension: CodeEntity) -> bool:
         package = self.namespace_of(extension)

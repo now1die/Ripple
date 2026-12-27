@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from tests.language_helpers import analyze
 
 
@@ -370,3 +372,83 @@ def test_php_tests() -> None:
         }
     )
     assert result.tests("tests/ATest.php") == {"ATest.testOne", "ATest.two", "ATest.three"}
+
+
+def _kotlin(body: str, more: str = "") -> dict[str, str | None]:
+    source = f"""
+class A {{
+    val part = C()
+    fun f() {{}}
+}}
+class C {{
+    fun go() {{}}
+}}
+class B {{
+    val part = D()
+    fun f() {{}}
+    fun own() {{}}
+{body}
+}}
+open class D {{
+    fun go() {{}}
+}}
+{more}
+"""
+    return {
+        name: target
+        for name, target in analyze({"a.kt": source}).calls("a.kt").items()
+        if name in {"f", "own", "this.f", "part.go"}
+    }
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "fun m(a: A) { a.apply { f() } }",
+        "fun m(a: A) { a.run { f() } }",
+        "fun m(a: A?) { a?.run { f() } }",
+        "fun m(a: A) { with(a) { f() } }",
+        "fun m() { A().apply { f() } }",
+        "fun m(a: A) { a.apply({ f() }) }",
+        "fun m(a: A, list: List<Int>) { a.apply { list.forEach { f() } } }",
+    ],
+)
+def test_kotlin_names_in_a_block_belong_to_its_value(block: str) -> None:
+    assert _kotlin(block) == {"f": "a.kt::A.f"}
+
+
+def test_kotlin_block_uses_the_class_for_names_its_value_does_not_have() -> None:
+    assert _kotlin("fun m(a: A) { a.apply { own() } }") == {"own": "a.kt::B.own"}
+
+
+def test_kotlin_block_of_an_unknown_value_is_not_guessed() -> None:
+    assert _kotlin("fun m(x: Library) { x.apply { f() } }") == {"f": "unresolved"}
+    assert _kotlin("fun m(x: Library) { x.apply { part.go() } }") == {"part.go": "unresolved"}
+
+
+def test_kotlin_this_and_fields_in_a_block_belong_to_its_value() -> None:
+    assert _kotlin("fun m(a: A) { a.apply { this.f() } }") == {"this.f": "a.kt::A.f"}
+    assert _kotlin("fun m(a: A) { a.apply { part.go() } }") == {"part.go": "a.kt::C.go"}
+
+
+@pytest.mark.parametrize("name", ["let", "also", "forEach"])
+def test_kotlin_ordinary_blocks_do_not_change_names(name: str) -> None:
+    assert _kotlin(f"fun m(a: A) {{ a.{name} {{ f() }} }}") == {"f": "a.kt::B.f"}
+    assert _kotlin("fun m() { run { f() } }") == {"f": "a.kt::B.f"}
+
+
+def test_kotlin_function_that_declares_the_value_of_its_block() -> None:
+    more = "fun build(block: A.() -> Unit) {}"
+    assert _kotlin("fun m() { build { f() } }", more) == {"f": "a.kt::A.f"}
+
+
+def test_kotlin_class_inside_a_block_comes_before_its_value() -> None:
+    body = """fun m(a: A) {
+        a.apply {
+            object : D() {
+                fun f() {}
+                fun k() { f() }
+            }
+        }
+    }"""
+    assert _kotlin(body) == {"f": "a.kt::B.m.$1.f"}

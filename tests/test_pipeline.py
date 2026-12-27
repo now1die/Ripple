@@ -188,7 +188,7 @@ def test_reports_invalid_repository_paths(
         analyze_repository(path)
 
 
-def test_reports_python_parser_failures_with_file_context(
+def test_records_parser_failures_with_file_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,15 +202,10 @@ def test_reports_python_parser_failures_with_file_context(
 
     monkeypatch.setattr(python_adapter, "parse_source", fail_parser)
 
-    with pytest.raises(
-        RepositoryAnalysisError,
-        match=r"python extraction for 'module.py': simulated parser failure",
-    ) as error:
-        analyze_repository(repository)
+    [failed] = analyze_repository(repository).failed_files
 
-    assert error.value.stage == "python extraction"
-    assert error.value.file_path == "module.py"
-    assert isinstance(error.value.__cause__, RuntimeError)
+    assert failed.file_path == "module.py"
+    assert failed.failure == "RuntimeError: simulated parser failure"
 
 
 def test_invokes_existing_resolver_with_extractions(

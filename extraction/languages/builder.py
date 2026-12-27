@@ -15,6 +15,10 @@ Attributes that the linker uses:
   local_type    the declared type of that variable, if there is one. "=make" stands
                 for the type that ``make()`` returns
   returns       the declared result type of a function
+  block_receivers  what an unqualified name in the call may belong to first, innermost
+                first, because the call is in a block such as Kotlin's "x.apply { f() }".
+                Each has the ``target_path``, ``is_local`` and ``local_type`` of the value,
+                or the ``callee`` that got the block and decides what the receiver is
   extends_type  for a function that is called like a method of a type, that type.
                 If the type is a parameter, that parameter has ``is_receiver``
 A name that starts with "global." is complete, such as ``\\A\\B`` in PHP.
@@ -22,8 +26,10 @@ A name that starts with "global." is complete, such as ``\\A\\B`` in PHP.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import PurePosixPath
 
@@ -95,6 +101,11 @@ class Block:
 
     names: dict[str, str | None]
     parent: Block | None
+    # The value whose members can be called without naming it: its "path" or "type",
+    # or the "callee" that the block is passed to.
+    receiver: Mapping[str, str | None] | None = None
+    # "this" is whatever the caller of the block chooses.
+    has_own_this: bool = False
 
 
 def _bind(names: dict[str, str | None], name: str, declared_type: str | None) -> None:
@@ -120,6 +131,7 @@ class Draft:
     entity: CodeEntity | None = None
     # The nameless functions around it, inside its parent.
     block: Block | None = None
+    has_own_this: bool = False
 
     def bind(self, name: str, declared_type: str | None = None) -> None:
         _bind(self.names, name, declared_type)
@@ -198,9 +210,18 @@ class Builder:
             scope.block,
         )
 
-    def anonymous(self, scope: Scope, names: Iterable[str | None] = ()) -> Scope:
+    def anonymous(
+        self,
+        scope: Scope,
+        names: Iterable[str | None] = (),
+        *,
+        receiver: Mapping[str, str | None] | None = None,
+        has_own_this: bool = False,
+    ) -> Scope:
         """Enter a function without a name. Its code belongs to the entity around it."""
-        block = Block({name: None for name in names if name}, scope.block)
+        block = Block(
+            {name: None for name in names if name}, scope.block, receiver, has_own_this
+        )
         return replace(scope, block=block)
 
     def anonymous_class(
@@ -377,7 +398,8 @@ class Builder:
         return node.text or b""
 
     def finish(self) -> ExtractionResult:
-        occurrences: dict[tuple[str, str], int] = {}
+        occurrences: dict[tuple[object, ...], int] = {}
+        repeated = Counter((draft.type, draft.qualified_name) for draft in self._drafts)
         types_here: dict[str, list[Draft]] = {}
         for draft in self._drafts:
             if draft.type == "class":
@@ -438,7 +460,12 @@ class Builder:
                 draft.attributes["base_names"] = list(
                     dict.fromkeys(draft.attributes["base_names"])
                 )
-            key = (draft.type, draft.qualified_name)
+            key: tuple[object, ...] = (draft.type, draft.qualified_name)
+            signature = None
+            if repeated[key] > 1 and draft.type != "class":
+                # Overloads. Counting them would give a new one the ID of another.
+                signature = _signature(draft)
+                key = (*key, *signature)
             index = occurrences.get(key, 0)
             occurrences[key] = index + 1
             draft.entity = _make_entity(
@@ -449,6 +476,7 @@ class Builder:
                 node=draft.node,
                 attributes=draft.attributes,
                 occurrence_index=index,
+                signature=signature,
             )
             if self.source is not None:
                 draft.entity = replace(draft.entity, source_range=self.source_of(draft.node))
@@ -476,6 +504,7 @@ class Builder:
                     "call_expression": self.source_of(item.node).decode("utf-8", "replace"),
                     **attributes,
                     **self._local_variable(item),
+                    **self._block_receivers(item),
                     "enclosing_entity_id": item.draft.entity.id,
                     "enclosing_qualified_name": item.draft.qualified_name,
                 }
@@ -507,21 +536,81 @@ class Builder:
     def _local_variable(self, item: _Pending) -> dict[str, object]:
         """Say whether a call goes through a variable, and the variable's type."""
         path = item.attributes["target_path"]
-        found = self._variable(item, str(path).split(".")[0]) if path else None
+        if path and str(path).startswith("this.") and self._has_own_this(item):
+            return {"is_local": False, "target_path": None}
+        return self._variable_details(item.draft, item.block, str(path) if path else None)
+
+    def _variable_details(
+        self, draft: Draft, block: Block | None, path: str | None
+    ) -> dict[str, object]:
+        found = self._find_variable(draft, block, path.split(".")[0]) if path else None
         if found is None:
             return {"is_local": False}
-        [declared] = found
+        return {"is_local": True, "local_type": self._followed(draft, block, found[0])}
+
+    def _followed(self, draft: Draft, block: Block | None, declared: str | None) -> str | None:
+        """Drop a type that is the result of a call on another variable."""
         if declared is not None and declared.startswith("="):
-            # Calls on other variables are not followed.
-            if self._variable(item, declared[1:].split(".")[0]) is not None:
-                declared = None
-        return {"is_local": True, "local_type": declared}
+            if self._find_variable(draft, block, declared[1:].split(".")[0]) is not None:
+                return None
+        return declared
 
     @staticmethod
-    def _variable(item: _Pending, head: str) -> tuple[str | None] | None:
-        """Return the type of a variable in a tuple, or None if it is no variable."""
+    def _has_own_this(item: _Pending) -> bool:
+        """Say whether "this" is not the object of the class around the call."""
         draft: Draft | None = item.draft
         block = item.block
+        while draft is not None:
+            while block is not None:
+                if block.has_own_this:
+                    return True
+                block = block.parent
+            if draft.has_own_this:
+                return True
+            if draft.type in {"class", "method"}:
+                return False
+            block = draft.block
+            draft = draft.parent
+        return False
+
+    def _block_receivers(self, item: _Pending) -> dict[str, object]:
+        path = item.attributes["target_path"]
+        if not path:
+            return {}
+        found: list[dict[str, object]] = []
+        draft: Draft | None = item.draft
+        block = item.block
+        is_outside = False
+        while draft is not None:
+            while block is not None:
+                if (receiver := block.receiver) is not None:
+                    entry: dict[str, object]
+                    if value := receiver.get("path") or receiver.get("callee"):
+                        name = "callee" if "callee" in receiver else "target_path"
+                        entry = {name: value}
+                        entry |= self._variable_details(draft, block.parent, value)
+                    else:
+                        declared = self._followed(
+                            draft, block.parent, type_name(receiver.get("type"))
+                        )
+                        entry = {"target_path": "it", "is_local": True, "local_type": declared}
+                    if is_outside:
+                        entry["is_outside_class"] = True
+                    found.append(entry)
+                block = block.parent
+            is_outside |= draft.type == "class"
+            block = draft.block
+            draft = draft.parent
+        return {"block_receivers": found} if found else {}
+
+    def _variable(self, item: _Pending, head: str) -> tuple[str | None] | None:
+        return self._find_variable(item.draft, item.block, head)
+
+    @staticmethod
+    def _find_variable(
+        draft: Draft | None, block: Block | None, head: str
+    ) -> tuple[str | None] | None:
+        """Return the type of a variable in a tuple, or None if it is no variable."""
         while draft is not None:
             while block is not None:
                 if head in block.names:
@@ -534,6 +623,24 @@ class Builder:
             block = draft.block
             draft = draft.parent
         return None
+
+
+def _signature(draft: Draft) -> list[object]:
+    """Return what tells overloads apart, including those of the functions around them.
+
+    Parameters count as they are written, but without defaults, because Swift overloads
+    can differ in their labels only.
+    """
+    found: list[object] = []
+    current: Draft | None = draft
+    while current is not None:
+        if current.type not in {"class", "module"}:
+            parameters = current.attributes["parameters"]
+            found.append(
+                [" ".join(str(item["source"]).split("=")[0].split()) for item in parameters]
+            )
+        current = current.parent
+    return [json.dumps(found)]
 
 
 Visitor = Callable[[Node, Scope], Iterable[tuple[Node, Scope]] | None]

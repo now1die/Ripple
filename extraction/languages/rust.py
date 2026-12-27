@@ -570,7 +570,7 @@ class _RustLinker(Linker):
                 continue
             try:
                 data = tomllib.loads(content.decode("utf-8", "replace"))
-            except tomllib.TOMLDecodeError:
+            except (ValueError, RecursionError):
                 continue
             folder = posixpath.dirname(path)
             package = data.get("package")

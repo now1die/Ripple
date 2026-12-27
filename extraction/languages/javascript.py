@@ -187,6 +187,7 @@ class _Extractor:
             returns=text(node.child_by_field_name("return_type")).lstrip(": ") or None,
             **attributes,
         )
+        inner.draft.has_own_this = not is_method and node.type != "arrow_function"
         for extra in names:
             inner.draft.bind(extra)
         return [
@@ -255,7 +256,9 @@ class _Extractor:
             names: list[str] = []
             typed = self.parameters(node.child_by_field_name("parameters"), names)
             names.append(text(node.child_by_field_name("parameter")))
-            inner = self.builder.anonymous(scope, names)
+            inner = self.builder.anonymous(
+                scope, names, has_own_this=node.type != "arrow_function"
+            )
             for item in typed:
                 self.builder.bind(inner, str(item["name"] or ""), item["type"])
             return [(child, inner) for child in node.named_children]
@@ -594,8 +597,8 @@ def _json_with_comments(content: bytes) -> object:
     value = re.sub(r'("(?:\\.|[^"\\])*")|,(?=\s*[}\]])', lambda match: match[1] or "", value)
     try:
         return json.loads(value)
-    except ValueError:
-        return None
+    except (ValueError, RecursionError):
+        return None  # Not JSON, or nested too deeply.
 
 
 class _JavaScriptLinker(Linker):
@@ -795,12 +798,21 @@ class _JavaScriptLinker(Linker):
                 file.bindings[name] = self.exported(target, symbol) or HIDDEN
 
     def exported(
-        self, module: CodeEntity, name: str, seen: frozenset[tuple[str, str]] = frozenset()
+        self, module: CodeEntity, name: str, seen: set[tuple[str, str]] | None = None
     ) -> Found:
-        """Find what a file exports under a name, following re-exports."""
+        """Find what a file exports under a name, following re-exports.
+
+        ``seen`` has what this search already looked at, so that it visits every file
+        once, however many ways lead there.
+        """
+        if seen is None:
+            try:
+                return self.exported(module, name, set())
+            except RecursionError:
+                return HIDDEN  # A very long chain of re-exports.
         if (module.id, name) in seen or module.id not in self.exports_of:
             return None
-        seen |= {(module.id, name)}
+        seen.add((module.id, name))
         exports = self.exports_of[module.id]
         wildcards = []
         for item in exports:
@@ -830,7 +842,7 @@ class _JavaScriptLinker(Linker):
         return tuple({entity.id: entity for entity in candidates}.values()) or None
 
     def own_name(
-        self, module: CodeEntity, name: str, seen: frozenset[tuple[str, str]]
+        self, module: CodeEntity, name: str, seen: set[tuple[str, str]]
     ) -> Found:
         """Find what a name means at the top level of a file."""
         aliases = module.attributes.get("aliases") or {}
@@ -846,11 +858,14 @@ class _JavaScriptLinker(Linker):
 
     def visible(self, file: SourceFile, entity: CodeEntity, name: str) -> Found:
         if name in (file.module.attributes.get("aliases") or {}):
-            return self.own_name(file.module, name, frozenset()) or HIDDEN
+            try:
+                return self.own_name(file.module, name, set()) or HIDDEN
+            except RecursionError:
+                return HIDDEN
         return None
 
     def imported_name(
-        self, module: CodeEntity, name: str, seen: frozenset[tuple[str, str]]
+        self, module: CodeEntity, name: str, seen: set[tuple[str, str]]
     ) -> Found:
         """Follow "import { a } from './x'; export { a }"."""
         file = self.file_of[module.id]
@@ -872,14 +887,10 @@ class _JavaScriptLinker(Linker):
     def module_member(self, module: CodeEntity, name: str) -> Found:
         return self.exported(module, name)
 
-    def member(self, classes, name, **options) -> Found:
-        found = super().member(classes, name, **options)
-        if found is None and any(
-            isinstance(item, CodeEntity) and item.attributes.get("has_unknown_base")
-            for item in classes
-        ):
+    def missing_member(self, classes: Iterable[CodeEntity]) -> Found:
+        if any(item.attributes.get("has_unknown_base") for item in classes):
             return HIDDEN
-        return found
+        return None
 
     def is_standard_library(self, module: str) -> bool | None:
         return module in _NODE_MODULES

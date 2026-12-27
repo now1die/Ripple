@@ -6,10 +6,16 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from extraction.ast_extractor import ExtractionResult
+from extraction.ast_extractor import (
+    CodeEntity,
+    ExtractionResult,
+    ParseStatus,
+    _normalize_file_path,
+    _stable_id,
+)
 from extraction.languages import ADAPTERS, Project, adapter_for
 from ingestion.language_detector import (
     FileOrigin,
@@ -48,6 +54,8 @@ class FileAnalysis:
     detection: LanguageDetection
     extraction_result: ExtractionResult | None = None
     origin: FileOrigin = FileOrigin()
+    # Why the file could not be analyzed. Its result then has only the module.
+    failure: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,12 +99,18 @@ class RepositoryAnalysisResult:
 
     @property
     def incomplete_files(self) -> tuple[str, ...]:
-        """Return parsed files whose syntax errors may have hidden some code."""
+        """Return files whose code may be missing: unreadable or with syntax errors."""
         return tuple(
             file.file_path
             for file in self.analyzed_files
             if file.extraction_result.parse_status.has_error
         )
+
+
+    @property
+    def failed_files(self) -> tuple[FileAnalysis, ...]:
+        """Return the files that could not be analyzed at all."""
+        return tuple(file for file in self.files if file.failure is not None)
 
 
 _INCLUDE = re.compile(rb"^[ \t]*#[ \t]*include[ \t]*[<\"]([^>\"\n]+)[>\"]", re.MULTILINE)
@@ -170,6 +184,36 @@ def detect_header_languages(contents: Mapping[str, bytes]) -> dict[str, Language
     return decided
 
 
+def _module_only(file_path: str, content: bytes, language: str) -> ExtractionResult:
+    """Return the result for a file whose code could not be analyzed.
+
+    It has the module, with the same ID as always, so that the file stays known. It
+    counts as incomplete, so nothing in the file is taken for deleted.
+    """
+    path = _normalize_file_path(file_path)
+    name = PurePosixPath(path).stem or path
+    lines = content.split(b"\n")
+    module = CodeEntity(
+        id=_stable_id("entity", [path, "module", _module_name(path), 0]),
+        type="module",
+        name=name,
+        qualified_name=_module_name(path),
+        file_path=path,
+        start_line=0,
+        end_line=len(lines) - 1,
+        start_column=0,
+        end_column=len(lines[-1]),
+        attributes={"language": language},
+        source_range=content,
+    )
+    return ExtractionResult((module,), (), ParseStatus(language, False, True, ()))
+
+
+def _module_name(path: str) -> str:
+    without_suffix = PurePosixPath(path).with_suffix("").as_posix().replace("/", ".")
+    return without_suffix or PurePosixPath(path).stem or path
+
+
 def _analyze_file(
     file_path: str,
     content: bytes,
@@ -182,12 +226,17 @@ def _analyze_file(
 
     try:
         extraction_result = adapter.extract(content, file_path, detection.language)
+    except MemoryError:
+        raise
     except Exception as error:
-        raise RepositoryAnalysisError(
-            f"{detection.language} extraction",
-            str(error),
-            file_path,
-        ) from error
+        # One unusual file must not stop the analysis of all others.
+        return FileAnalysis(
+            file_path=file_path,
+            detection=detection,
+            extraction_result=_module_only(file_path, content, detection.language),
+            origin=origin,
+            failure=f"{type(error).__name__}: {error}",
+        )
 
     return FileAnalysis(
         file_path=file_path,
@@ -202,7 +251,9 @@ def _link_files(
 ) -> tuple[FileAnalysis, ...]:
     """Resolve the relationships between files, separately for each adapter."""
     analyzed = {
-        file.file_path: file for file in files if file.extraction_result is not None
+        file.file_path: file
+        for file in files
+        if file.extraction_result is not None and file.failure is None
     }
     project = Project(
         contents=contents,

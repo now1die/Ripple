@@ -17,7 +17,11 @@ from extraction.evidence_collector import utc_now
 from extraction.languages import adapter_for
 from extraction.facts_export import build_facts_from_analysis
 from extraction.pytest_links import run_tests_with_coverage
-from extraction.secret_redaction import SecretRedactionConfig, redact_artifacts
+from extraction.secret_redaction import (
+    SecretRedactionConfig,
+    redact_artifacts,
+    redact_text,
+)
 from ingestion.pipeline import (
     RepositoryAnalysisError,
     RepositoryAnalysisResult,
@@ -478,6 +482,7 @@ def export_phase1(
                 captured.base_commit_hash,
                 provenance,
             )
+            _report_failed_files(analysis)
             documents = build_documents(
                 analysis,
                 repository,
@@ -497,6 +502,7 @@ def export_phase1(
             )
 
     analysis = analyze_repository(repository_path)
+    _report_failed_files(analysis)
 
     if run_tests:
         with tempfile.TemporaryDirectory(prefix="evomind-test-reports-") as directory:
@@ -540,6 +546,12 @@ def export_phase1(
         neo4j_user=neo4j_user,
         neo4j_password=neo4j_password,
     )
+
+
+def _report_failed_files(analysis: RepositoryAnalysisResult) -> None:
+    for file in analysis.failed_files:
+        reason = redact_text(str(file.failure))
+        print(f"Could not analyze {file.file_path}: {reason}", file=sys.stderr)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

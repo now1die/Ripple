@@ -88,6 +88,9 @@ worktree snapshots because they need snapshot-specific run metadata.
   stored source and positions are always those of the original file.
 - Some grammars reject valid new syntax. Such files are listed in `incomplete_files`,
   and the rest of the file is still analyzed.
+- In a Kotlin block such as `cart.apply { add() }`, names belong to `cart` first. If its
+  type is not known, they stay `unresolved`. The same goes for `this` in a JavaScript
+  `function` that is passed to another one.
 - Tests are found for pytest, Jest, Vitest, Mocha, JUnit, xUnit, NUnit,
   MSTest, Go, Rust, XCTest, Swift Testing, PHPUnit, RSpec, Minitest, GoogleTest,
   Catch2 and Boost.Test. Test results, coverage, and links by name are only collected
@@ -122,7 +125,7 @@ worktree snapshots because they need snapshot-specific run metadata.
   report files. `graph.json` contains normalized names, paths, relationships,
   and source hashes, but no raw source ranges.
 - Content strings in all three artifacts and decoded source ranges are checked
-  by the `evomind-secret-v3` rules. Structural IDs, hashes, repository identity,
+  by the `evomind-secret-v4` rules. Structural IDs, hashes, repository identity,
   and path fields are left unchanged to preserve identity and provenance.
   Recognized values are replaced with `[REDACTED]`; source ranges remain
   base64-encoded after redaction. Each artifact's `source_redaction` metadata
@@ -199,7 +202,10 @@ observed.
 `incomplete_files` maps a `partial` collection to the repository-relative paths
 it could not fully read. It is `{}` if there are none. Only `partial` collections
 may be listed, and a listed collection has at least one path. A file with a syntax
-error makes `code`, `dependencies`, and `tests` partial, and is listed under each.
+error makes `code`, `dependencies`, and `tests` partial, and is listed under each. So
+does a file that could not be analyzed at all, for example because its code is nested
+thousands of levels deep. Its result has only the module, `success: false` and no
+`errors`, and the command line prints the reason. The other files are not affected.
 
 The graph store upserts facts of `complete` and `partial` collections. It closes a
 missing fact only if all of its collections show that it is gone:
@@ -271,6 +277,15 @@ added languages other than Python and these graph properties; export older files
 | `ecosystem` | ExternalModule | Where the module comes from, such as `python`, `npm` or `jvm` |
 | `framework` | Test | Such as `pytest`, `junit` or `rspec` |
 | `test_id` | Test | The test's file and name |
+
+The graph store refuses a snapshot with an older schema version than the one that a
+repository's graph was stored with, because the older program would close facts that it
+does not know. Programs from before this check still overwrite newer graphs, so everyone
+who writes to the same database must update.
+
+Functions and methods with the same name in one file, such as overloads, include their
+parameters in their identifier, except in Python. So a new overload does not take the
+identifier of another. A function gets a new identifier when its first overload is added.
 
 The identifiers of Python facts did not change. An external module that is not a
 Python one is identified as `external:<ecosystem>:<name>`.

@@ -228,3 +228,17 @@ def test_syntax_error_is_reported() -> None:
 def test_deeply_nested_code() -> None:
     result = analyze({"a.js": "f(" * 5000 + ")" * 5000})
     assert len(result.relationships("a.js", "CALLS")) == 5000
+
+
+def test_this_in_a_callback_is_not_the_class() -> None:
+    source = """class A {{
+        f() {{}}
+        m(xs) {{ xs.forEach({callback}); }}
+    }}"""
+    for callback, target in {
+        "() => this.f()": "a.js::A.f",
+        "function () { this.f(); }": "unresolved",
+        "function () { return () => this.f(); }": "unresolved",
+    }.items():
+        found = analyze({"a.js": source.format(callback=callback)}).calls("a.js")
+        assert found["this.f"] == target, callback
