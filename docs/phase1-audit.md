@@ -70,7 +70,7 @@ commit and source contents are consistent even when the working tree is dirty.
 - `evidence.json` exports test/dependency/history facts and commit subjects;
   it does not embed raw JUnit or coverage report files. `graph.json` exports
   normalized facts, names, paths, and source hashes, but no raw source ranges.
-- By default, `evomind-secret-v3` scans content strings in all three artifacts
+- By default, `evomind-secret-v4` scans content strings in all three artifacts
   and decoded source ranges, while preserving structural IDs, hashes, repository
   identity, and paths. Recognized values are replaced with
   `[REDACTED]`; `source_redaction` metadata reports enablement, ruleset,
