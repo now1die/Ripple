@@ -20,7 +20,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "1.4"
+      "const": "1.5"
     },
     "repository": {
       "type": "string",
@@ -571,7 +571,8 @@
                     "const": true
                   },
                   "name": {
-                    "const": "tree-sitter-python"
+                    "type": "string",
+                    "minLength": 1
                   },
                   "result": {
                     "$ref": "#/$defs/extraction"

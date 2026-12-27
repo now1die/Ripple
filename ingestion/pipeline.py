@@ -97,6 +97,11 @@ class RepositoryAnalysisResult:
         )
 
 
+def detect_header_languages(contents: Mapping[str, bytes]) -> dict[str, LanguageDetection]:
+    """Return the language of ``.h`` files, which can be C or C++."""
+    return {}
+
+
 def _analyze_file(
     file_path: str,
     content: bytes,

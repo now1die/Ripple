@@ -1,0 +1,494 @@
+"""Collects the entities and relationships of one file, for all languages but Python.
+
+Adapters walk the syntax tree and report what they see. The builder keeps track of
+scopes, and at the end turns the reports into an ``ExtractionResult``. Nothing is
+linked to other files here; ``linking.py`` does that from the attributes.
+
+Attributes that the linker uses:
+  full_name     the name code uses to refer to the entity, such as ``com.x.Cart.add``.
+                Parts are always joined with "." whatever the language writes
+  owner         for a method written outside its type, the name of the type
+  field_types   declared types of a class's fields
+  target_path   the called name, split at its separators and joined with "."
+                It is absent if the call is on the result of an expression
+  is_local      the call goes through a parameter or local variable
+  local_type    the declared type of that variable, if there is one
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
+
+from tree_sitter import Node
+
+from extraction.ast_extractor import (
+    CodeEntity,
+    EntityType,
+    ExtractionResult,
+    ParseStatus,
+    Relationship,
+    RelationshipType,
+    ResolutionStatus,
+    _location,
+    _make_entity,
+    _normalize_file_path,
+    _stable_id,
+)
+from ingestion.parser import ParseResult
+
+_IDENTIFIER = re.compile(r"[@$#]?[^\W\d][\w$]*[?!]?")
+_SEPARATOR = re.compile(r"\?\.|!\.|::|\?->|->|\.|\\")
+_DECLARED_TYPE = re.compile(r"[^\W\d][\w$]*(\.[^\W\d][\w$]*)*")
+
+
+def text(node: Node | None) -> str:
+    return (node.text or b"").decode("utf-8", "replace") if node is not None else ""
+
+
+def remove_type_arguments(value: str) -> str:
+    """Remove balanced ``<...>`` parts, such as in ``Map<String, List<X>>``."""
+    while True:
+        shorter = re.sub(r"(?:::)?<[^<>]*>", "", value)
+        if shorter == value:
+            return value
+        value = shorter
+
+
+def split_name(value: str) -> list[str] | None:
+    """Split ``a.b``, ``A::B``, ``$a->b`` or ``A\\B``, or return None if it is not a name."""
+    parts = _SEPARATOR.split(re.sub(r"\s+", "", remove_type_arguments(value)))
+    if parts and not parts[0]:
+        parts = parts[1:]  # A leading "\" or "::" means the global namespace.
+    if not parts or not all(_IDENTIFIER.fullmatch(part) for part in parts):
+        return None
+    return parts
+
+
+def type_name(value: str | None) -> str | None:
+    """Return the name of a declared type, or None if it is not a single plain type."""
+    if not value:
+        return None
+    value = remove_type_arguments(value)
+    value = re.sub(r"\b(?:const|mut|dyn|struct|class|enum|final|readonly|typename)\b", " ", value)
+    value = re.sub(r"[\s*&?!:]+$|^[\s*&?:]+", "", value.replace("::", ".").replace("\\", "."))
+    value = value.strip().strip(".")
+    return value if _DECLARED_TYPE.fullmatch(value) else None
+
+
+@dataclass
+class Block:
+    """The variables of a function that has no name, such as a callback."""
+
+    names: dict[str, str | None]
+    parent: Block | None
+
+
+def _bind(names: dict[str, str | None], name: str, declared_type: str | None) -> None:
+    if name:
+        if name in names and names[name] != declared_type:
+            declared_type = None  # Bound twice with different types.
+        names[name] = declared_type
+
+
+@dataclass
+class Draft:
+    """An entity that is still being built."""
+
+    type: EntityType
+    name: str
+    qualified_name: str
+    node: Node
+    parent: Draft | None
+    attributes: dict[str, object]
+    # Names bound here, with their declared types. For a class these are its fields.
+    names: dict[str, str | None] = field(default_factory=dict)
+    child_names: set[str] = field(default_factory=set)
+    entity: CodeEntity | None = None
+    # The nameless functions around it, inside its parent.
+    block: Block | None = None
+
+    def bind(self, name: str, declared_type: str | None = None) -> None:
+        _bind(self.names, name, declared_type)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """A place in the code: the innermost entity plus any namespace around it."""
+
+    draft: Draft
+    qualified_name: str
+    full_name: str
+    is_test_code: bool = False
+    block: Block | None = None
+
+    def join(self, name: str) -> str:
+        return f"{self.full_name}.{name}" if self.full_name else name
+
+
+@dataclass
+class _Pending:
+    type: RelationshipType
+    draft: Draft
+    node: Node
+    attributes: dict[str, object]
+    block: Block | None
+
+
+class Builder:
+    """Collects one file. ``root_name`` is the full name that the file's code starts with."""
+
+    def __init__(self, result: ParseResult, file_path: str, root_name: str = "") -> None:
+        self.result = result
+        self.file_path = _normalize_file_path(file_path)
+        path = PurePosixPath(self.file_path)
+        name = path.stem or path.name or self.file_path
+        qualified_name = path.with_suffix("").as_posix().replace("/", ".") or name
+        self.module = Draft(
+            "module",
+            name,
+            qualified_name,
+            result.root_node,
+            None,
+            {"language": result.language, "full_name": root_name, "kind": "module"},
+        )
+        self.root = Scope(self.module, qualified_name, root_name)
+        self._drafts = [self.module]
+        self._pending: list[_Pending] = []
+
+    # Reports from the adapter
+
+    def set_root_name(self, name: str) -> Scope:
+        """Set the package of the file, for languages that declare it in the code."""
+        self.module.attributes["full_name"] = name
+        self.root = Scope(self.module, self.root.qualified_name, name)
+        return self.root
+
+    def namespace(self, scope: Scope, name: str, is_test_code: bool = False) -> Scope:
+        """Enter a namespace, which changes names but is not an entity itself."""
+        return Scope(
+            scope.draft,
+            f"{scope.qualified_name}.{name}",
+            scope.join(name),
+            scope.is_test_code or is_test_code,
+            scope.block,
+        )
+
+    def anonymous(self, scope: Scope, names: Iterable[str | None] = ()) -> Scope:
+        """Enter a function without a name. Its code belongs to the entity around it."""
+        block = Block({name: None for name in names if name}, scope.block)
+        return replace(scope, block=block)
+
+    def declare(
+        self,
+        node: Node,
+        entity_type: EntityType,
+        name: str,
+        scope: Scope,
+        *,
+        kind: str,
+        owner: str | None = None,
+        parameters: list[dict[str, object]] | None = None,
+        decorators: list[dict[str, object]] | None = None,
+        is_async: bool = False,
+        is_test: bool = False,
+        **attributes: object,
+    ) -> Scope:
+        """Report a class, function or method, and return the scope inside it."""
+        path = f"{owner}.{name}" if owner else name
+        qualified_name = f"{scope.qualified_name}.{path}"
+        full_name = scope.join(path)
+        values: dict[str, object] = {
+            "language": self.result.language,
+            "kind": kind,
+            "full_name": full_name,
+            "decorators": decorators or [],
+            "is_test_code": scope.is_test_code or is_test,
+        }
+        if entity_type == "class":
+            values["base_names"] = []
+        else:
+            values |= {
+                "parameters": parameters or [],
+                "is_async": is_async,
+                "is_pytest_fixture": False,
+                "is_parameterized_test": False,
+                "is_test": is_test,
+            }
+        if owner:
+            values["owner"] = owner
+        draft = Draft(entity_type, name, qualified_name, node, scope.draft, values | attributes)
+        draft.block = scope.block
+        for parameter in parameters or []:
+            draft.bind(str(parameter["name"] or ""), type_name(parameter["type"]))
+        if not owner:
+            scope.draft.child_names.add(name)
+        self._drafts.append(draft)
+        return Scope(draft, qualified_name, full_name, scope.is_test_code or is_test)
+
+    def bind(self, scope: Scope, name: str, declared_type: str | None = None) -> None:
+        """Report a variable, or a field if the scope is a class."""
+        names = scope.block.names if scope.block is not None else scope.draft.names
+        _bind(names, name, type_name(declared_type))
+
+    def add_import(
+        self,
+        node: Node,
+        scope: Scope,
+        module: str | None,
+        symbol: str | None = None,
+        alias: str | None = None,
+        **attributes: object,
+    ) -> None:
+        self._add(
+            "IMPORTS",
+            scope,
+            node,
+            {
+                "imported_module": module,
+                "imported_symbol": symbol,
+                "alias": alias,
+                "relative_level": 0,
+                **attributes,
+            },
+        )
+
+    def add_base(self, node: Node, scope: Scope, name: str, kind: str = "extends") -> None:
+        """Report that the class of ``scope`` extends, implements or includes a type."""
+        base = type_name(name)
+        if base is None:
+            return
+        scope.draft.attributes["base_names"].append(base)
+        self._add("INHERITS", scope, node, {"base_name": base, "inheritance_kind": kind})
+
+    def add_call(
+        self,
+        node: Node,
+        scope: Scope,
+        callee: str,
+        argument_count: int | None,
+        category: str = "call",
+        path: list[str] | None = None,
+    ) -> None:
+        """Report a call. ``path`` overrides how the callee's name is split."""
+        path = path or split_name(callee)
+        self._add(
+            "CALLS",
+            scope,
+            node,
+            {
+                "callable_name": callee if path else "",
+                "call_category": category if path else "dynamic",
+                "target_path": ".".join(path) if path else None,
+                "argument_count": argument_count,
+            },
+        )
+
+    def _add(
+        self,
+        relationship_type: RelationshipType,
+        scope: Scope,
+        node: Node,
+        attributes: dict[str, object],
+    ) -> None:
+        self._pending.append(
+            _Pending(relationship_type, scope.draft, node, attributes, scope.block)
+        )
+
+    # Result
+
+    def finish(self) -> ExtractionResult:
+        occurrences: dict[tuple[str, str], int] = {}
+        types_here: dict[str, list[Draft]] = {}
+        for draft in self._drafts:
+            if draft.type == "class":
+                types_here.setdefault(draft.attributes["full_name"], []).append(draft)
+        relationships: dict[str, Relationship] = {}
+
+        def add(
+            relationship_type: RelationshipType,
+            source: Draft,
+            target: Draft | None,
+            node: Node,
+            attributes: dict[str, object],
+        ) -> None:
+            location = _location(node)
+            status: ResolutionStatus = "resolved" if target else "unresolved"
+            identifier = _stable_id(
+                "relationship",
+                [
+                    relationship_type,
+                    source.entity.id,
+                    target.entity.id if target else None,
+                    self.file_path,
+                    location,
+                    attributes,
+                ],
+            )
+            relationships.setdefault(
+                identifier,
+                Relationship(
+                    id=identifier,
+                    type=relationship_type,
+                    source_entity_id=source.entity.id,
+                    target_entity_id=target.entity.id if target else None,
+                    file_path=self.file_path,
+                    **location,
+                    attributes=attributes,
+                    resolution_status=status,
+                    source_range=node.text or b"",
+                ),
+            )
+
+        for draft in self._drafts:
+            parent = draft.parent
+            if owner := draft.attributes.get("owner"):
+                owner_name = str(draft.attributes["full_name"]).rpartition(".")[0]
+                found = types_here.get(owner_name, [])
+                parent = found[0] if len(found) == 1 else parent
+            if parent is not None:
+                draft.parent = parent
+                draft.attributes |= {
+                    "parent_entity_id": parent.entity.id if parent.entity else None,
+                    "parent_qualified_name": parent.qualified_name,
+                }
+            if draft.type == "class":
+                draft.attributes["field_types"] = {
+                    name: declared for name, declared in draft.names.items() if declared
+                }
+                draft.attributes["base_names"] = list(
+                    dict.fromkeys(draft.attributes["base_names"])
+                )
+            key = (draft.type, draft.qualified_name)
+            index = occurrences.get(key, 0)
+            occurrences[key] = index + 1
+            draft.entity = _make_entity(
+                entity_type=draft.type,
+                name=draft.name,
+                qualified_name=draft.qualified_name,
+                file_path=self.file_path,
+                node=draft.node,
+                attributes=draft.attributes,
+                occurrence_index=index,
+            )
+        for draft in self._drafts[1:]:
+            # A method can come before its type, so this needs every entity's ID.
+            draft.attributes["parent_entity_id"] = draft.parent.entity.id
+            add("CONTAINS", draft.parent, draft, draft.node, {"child_type": draft.type})
+
+        for item in self._pending:
+            attributes = item.attributes
+            if item.type == "CALLS":
+                attributes = {
+                    "call_expression": text(item.node),
+                    **attributes,
+                    **self._local_variable(item),
+                    "enclosing_entity_id": item.draft.entity.id,
+                    "enclosing_qualified_name": item.draft.qualified_name,
+                }
+            add(item.type, item.draft, None, item.node, attributes)
+
+        return ExtractionResult(
+            entities=tuple(draft.entity for draft in self._drafts),
+            relationships=tuple(
+                sorted(
+                    relationships.values(),
+                    key=lambda item: (
+                        item.start_line,
+                        item.start_column,
+                        item.end_line,
+                        item.end_column,
+                        item.type,
+                        item.id,
+                    ),
+                )
+            ),
+            parse_status=ParseStatus(
+                language=self.result.language,
+                success=self.result.success,
+                has_error=self.result.has_error,
+                errors=self.result.errors,
+            ),
+        )
+
+    @staticmethod
+    def _local_variable(item: _Pending) -> dict[str, object]:
+        """Say whether a call goes through a variable, and the variable's type."""
+        path = item.attributes["target_path"]
+        if path is None:
+            return {"is_local": False}
+        head = str(path).split(".")[0]
+        draft: Draft | None = item.draft
+        block = item.block
+        while draft is not None:
+            while block is not None:
+                if head in block.names:
+                    return {"is_local": True, "local_type": block.names[head]}
+                block = block.parent
+            if head in draft.child_names:
+                break  # A nested function or class, which is an entity.
+            if draft.type != "class" and head in draft.names:
+                return {"is_local": True, "local_type": draft.names[head]}
+            block = draft.block
+            draft = draft.parent
+        return {"is_local": False}
+
+
+Visitor = Callable[[Node, Scope], Iterable[tuple[Node, Scope]] | None]
+
+
+def walk(root: Node, scope: Scope, visit: Visitor) -> None:
+    """Visit nodes in source order, without recursion so that deep code is safe.
+
+    ``visit`` returns what to visit next, or None for all named children in the
+    same scope. Code that the parser could not understand is skipped.
+    """
+    stack = [(root, scope)]
+    while stack:
+        node, current = stack.pop()
+        if node.type == "ERROR" or node.is_missing:
+            continue
+        following = visit(node, current)
+        if following is None:
+            following = [(child, current) for child in node.named_children]
+        stack.extend(reversed(list(following)))
+
+
+def children(node: Node | None, *types: str) -> Iterator[Node]:
+    """Yield the named children, optionally only those of the given types."""
+    if node is not None:
+        for child in node.named_children:
+            if not types or child.type in types:
+                yield child
+
+
+def has_token(node: Node, *tokens: str) -> bool:
+    """Say whether a keyword such as ``async`` is a direct child or a modifier."""
+    return any(
+        child.type in tokens
+        or ("modifier" in child.type and not set(text(child).split()).isdisjoint(tokens))
+        for child in node.children
+    )
+
+
+def parameter(
+    name: str | None,
+    declared_type: str | None,
+    source: str,
+    *,
+    optional: bool = False,
+    variadic: bool = False,
+) -> dict[str, object]:
+    return {
+        "name": name or None,
+        "kind": "var_positional" if variadic else "positional_or_keyword",
+        "type": declared_type or None,
+        "is_optional": optional or variadic,
+        "source": source,
+    }
+
+
+def decorator(name: str, node: Node) -> dict[str, object]:
+    return {"name": name, "uses_attribute": "." in name, "arguments": [], **_location(node)}

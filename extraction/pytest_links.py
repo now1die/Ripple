@@ -1,4 +1,4 @@
-"""Find pytest tests, link them to the code they exercise, and read test results.
+"""Find tests, link them to the code they exercise, and read test results.
 
 Evidence for a TESTS edge, from weakest to strongest:
   name      test_authenticate and a function called authenticate
@@ -12,6 +12,9 @@ Only the last two say that the test uses the entity, so only they set
 skipped test; only coverage shows execution. A name or import is just a hint. An
 import at the top of a file is linked to every test in that file. Calls made by
 fixtures, or on objects whose class is not known, are not linked to the test.
+
+Tests are found for every analyzed language, by the adapters. Test names are only
+compared, and results and coverage only read, for pytest.
 
 Lines from Person 1 are zero-based; coverage.py lines are one-based.
 """
@@ -42,6 +45,7 @@ from knowledge_graph.entity_ids import node_uid
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
 EXTRACTOR = "pytest-links"
+OTHER_EXTRACTOR = "test-links"
 _RANK = {"name": 1, "import": 2, "call": 3, "coverage": 4}
 _EXERCISING_KINDS = {"call", "coverage"}
 _TARGET_TYPES = {"function", "method", "class"}
@@ -243,8 +247,10 @@ class _Index:
         self.relationships = [
             rel for extraction in analysis.extraction_results for rel in extraction.relationships
         ]
-        # test entity id -> (pytest id, class name or None)
+        # test entity id -> (test id, class name or None)
         self.tests: dict[str, tuple[str, str | None]] = {}
+        self.pytest_tests: set[str] = set()
+        self._add_marked_tests()
         for entity in self.entities.values():
             if entity.type not in {"function", "method"} or not is_test_file(entity.file_path):
                 continue
@@ -258,6 +264,28 @@ class _Index:
             elif entity.type == "method" and parent.type == "class" and parent.name.startswith("Test"):
                 self.tests[entity.id] = (f"{entity.file_path}::{parent.name}::{entity.name}", parent.name)
 
+        self.pytest_tests = {
+            test_id for test_id in self.tests if not self.entities[test_id].attributes.get("is_test")
+        }
+
+    def _add_marked_tests(self) -> None:
+        """Add the tests that the language adapters found."""
+        used: dict[str, int] = {}
+        for entity in self.entities.values():
+            if not entity.attributes.get("is_test"):
+                continue
+            module = self.module_of_file[entity.file_path]
+            name = entity.qualified_name.removeprefix(f"{module.qualified_name}.")
+            test_id = f"{entity.file_path}::{name}"
+            used[test_id] = used.get(test_id, 0) + 1
+            if used[test_id] > 1:
+                test_id += f"#{used[test_id]}"
+            self.tests[entity.id] = (test_id, None)
+
+    @staticmethod
+    def is_test_code(entity: CodeEntity) -> bool:
+        return is_test_file(entity.file_path) or bool(entity.attributes.get("is_test_code"))
+
     def owning_test(self, entity_id: str | None) -> str | None:
         """Return the test containing this entity (itself or an enclosing one)."""
         seen = 0
@@ -270,7 +298,7 @@ class _Index:
         return None
 
     def is_target(self, entity: CodeEntity | None, allow_module: bool = False) -> bool:
-        if entity is None or is_test_file(entity.file_path):
+        if entity is None or self.is_test_code(entity):
             return False
         return entity.type in _TARGET_TYPES or (allow_module and entity.type == "module")
 
@@ -297,7 +325,7 @@ def _static_evidence(index: _Index) -> dict[tuple[str, str], dict[str, set[int]]
             owner = index.owning_test(source.id)
             if owner is not None:
                 owners = [owner]
-            elif source.type == "module" and is_test_file(source.file_path):
+            elif source.type == "module" and index.is_test_code(source):
                 owners = tests_of_file.get(source.file_path, [])
             else:
                 owners = []
@@ -307,9 +335,9 @@ def _static_evidence(index: _Index) -> dict[tuple[str, str], dict[str, set[int]]
     # Name match: test_authenticate -> authenticate, only when it is not a guess.
     by_name: dict[str, list[CodeEntity]] = defaultdict(list)
     for entity in index.entities.values():
-        if index.is_target(entity):
+        if index.is_target(entity) and "language" not in entity.attributes:
             by_name[entity.name].append(entity)
-    for test_id in index.tests:
+    for test_id in index.pytest_tests:
         test = index.entities[test_id]
         wanted = test.name.removeprefix("test").lstrip("_")
         candidates = by_name.get(wanted, []) if wanted else []
@@ -572,19 +600,25 @@ def build_test_facts(
         entity = index.entities[entity_id]
         uid = node_uid(repository, f"test:{pytest_id}")
         test_uid[entity_id] = uid
-        test_by_pytest_id[pytest_id] = entity_id
+        is_pytest = entity_id in index.pytest_tests
+        framework = "pytest" if is_pytest else entity.attributes["test_framework"]
+        if is_pytest:
+            test_by_pytest_id[pytest_id] = entity_id
         properties = {
             "name": entity.name,
             "qualified_name": entity.qualified_name,
-            "pytest_id": pytest_id,
+            "test_id": pytest_id,
+            "framework": framework,
             "file_path": entity.file_path,
             "start_line": entity.start_line,
             "end_line": entity.end_line,
             "entity_uid": node_uid(repository, entity.id),
             "is_parameterized": bool(entity.attributes.get("is_parameterized_test")),
-            "extractors": [EXTRACTOR],
+            "extractors": [EXTRACTOR if is_pytest else OTHER_EXTRACTOR],
             "collection": "tests",
         }
+        if is_pytest:
+            properties["pytest_id"] = pytest_id
         if class_name:
             properties["class_name"] = class_name
         nodes[uid] = GraphNode(uid, "Test", properties)
@@ -634,7 +668,10 @@ def build_test_facts(
             "covered_lines": sorted(line - 1 for line in kinds.get("coverage", ())),
             "file_path": index.entities[test_id].file_path,
             "lines": sorted(kinds.get("call") or [index.entities[test_id].start_line]),
-            "extractors": [EXTRACTOR] + (["coverage"] if "coverage" in kinds else []),
+            "extractors": [
+                EXTRACTOR if test_id in index.pytest_tests else OTHER_EXTRACTOR
+            ]
+            + (["coverage"] if "coverage" in kinds else []),
             "collection": "tests",
             "collections": sorted(
                 {"tests"} | ({"coverage"} if "coverage" in kinds else set())
@@ -655,7 +692,7 @@ def build_test_facts(
         "coverage_status": coverage_status,
     }
     if junit_path is not None:
-        test_files = sorted({index.entities[t].file_path for t in index.tests})
+        test_files = sorted({index.entities[t].file_path for t in index.pytest_tests})
         cases, summary = _read_junit(junit_path, test_files)
         report["unmatched_results"] = summary["unmatched"]
         if run_metadata is not None:

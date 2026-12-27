@@ -14,6 +14,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from extraction.evidence_collector import utc_now
+from extraction.languages import adapter_for
 from extraction.facts_export import build_facts_from_analysis
 from extraction.pytest_links import run_tests_with_coverage
 from extraction.secret_redaction import SecretRedactionConfig, redact_artifacts
@@ -30,7 +31,7 @@ from ingestion.worktree_snapshot import (
 )
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot
 
-CONTRACT_VERSION = "1.4"
+CONTRACT_VERSION = "1.5"
 _SCHEMA_DIRECTORY = Path(__file__).parents[1] / "docs" / "contract" / "schemas"
 
 
@@ -102,10 +103,7 @@ def build_documents(
     files: list[dict[str, object]] = []
     for file in analysis.files:
         extraction = file.extraction_result
-        supported = (
-            file.detection.category == "source"
-            and file.detection.language == "python"
-        )
+        adapter = adapter_for(file.detection.language)
         files.append(
             {
                 "path": file.file_path,
@@ -119,9 +117,13 @@ def build_documents(
                     "reason": file.origin.reason,
                 },
                 "parser": {
-                    "supported": supported,
+                    "supported": adapter is not None,
                     "attempted": extraction is not None,
-                    "name": "tree-sitter-python" if extraction is not None else None,
+                    "name": (
+                        adapter.extractor_name(file.detection.language)
+                        if extraction is not None
+                        else None
+                    ),
                     "result": extraction.to_dict() if extraction is not None else None,
                 },
             }

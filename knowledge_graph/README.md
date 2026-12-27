@@ -169,7 +169,7 @@ The file is checked before anything is written. It is rejected if
 
 ```json
 {
-  "schema_version": "1.4",
+  "schema_version": "1.5",
   "repository": "my-project",
   "commit_hash": "<full hash>",
   "snapshot_id": "commit:<full hash>",

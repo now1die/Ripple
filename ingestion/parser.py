@@ -1,11 +1,12 @@
-"""Parse Python source with Tree-sitter."""
+"""Parse source code with Tree-sitter."""
 
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass
+from functools import cache
 from typing import Literal
 
-import tree_sitter_python
 from tree_sitter import Language, Node, Parser, Tree
 
 
@@ -30,7 +31,7 @@ class SyntaxErrorInfo:
 
 @dataclass(frozen=True)
 class ParseResult:
-    """The Python syntax tree and any syntax issues found while parsing."""
+    """The syntax tree and any syntax issues found while parsing."""
 
     tree: Tree
     root_node: Node
@@ -40,7 +41,21 @@ class ParseResult:
     success: bool
 
 
-_PYTHON_LANGUAGE = Language(tree_sitter_python.language())
+# Detected language -> grammar package and the function that returns the grammar.
+_GRAMMARS: dict[str, tuple[str, str]] = {
+    "python": ("tree_sitter_python", "language"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "jsx": ("tree_sitter_javascript", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+}
+
+
+@cache
+def _grammar(language: str) -> Language:
+    """Load a grammar when it is first needed."""
+    package, function = _GRAMMARS[language]
+    return Language(getattr(importlib.import_module(package), function)())
 
 
 def _collect_syntax_errors(root_node: Node, source: bytes) -> tuple[SyntaxErrorInfo, ...]:
@@ -79,20 +94,21 @@ def _collect_syntax_errors(root_node: Node, source: bytes) -> tuple[SyntaxErrorI
 
 
 def parse_source(source: str | bytes, language: str = "python") -> ParseResult:
-    """Parse Python source and report Tree-sitter syntax errors.
+    """Parse source and report Tree-sitter syntax errors.
 
     Error line and column positions are zero-based; columns count UTF-8 bytes,
     matching Tree-sitter's points. ``source_range`` contains the original
     bytes covered by the ERROR or MISSING node (empty for a missing node).
-    Only the canonical language identifier ``"python"`` is supported.
+    ``language`` is a name used by ``language_detector``.
     """
-    if language != "python":
+    if language not in _GRAMMARS:
         raise UnsupportedLanguageError(
-            f"Unsupported language {language!r}; only 'python' is supported."
+            f"Unsupported language {language!r}; supported are "
+            f"{', '.join(sorted(_GRAMMARS))}."
         )
 
     source_bytes = source.encode("utf-8") if isinstance(source, str) else source
-    parser = Parser(_PYTHON_LANGUAGE)
+    parser = Parser(_grammar(language))
     tree = parser.parse(source_bytes)
     root_node = tree.root_node
     errors = _collect_syntax_errors(root_node, source_bytes)

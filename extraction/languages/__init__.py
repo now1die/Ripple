@@ -8,9 +8,13 @@ the graph and the exports, is shared and does not depend on the language.
 from __future__ import annotations
 
 from extraction.languages.base import LanguageAdapter, Project
+from extraction.languages.javascript import JavaScriptAdapter
 from extraction.languages.python import PythonAdapter
 
-ADAPTERS: tuple[LanguageAdapter, ...] = (PythonAdapter(),)
+ADAPTERS: tuple[LanguageAdapter, ...] = (
+    PythonAdapter(),
+    JavaScriptAdapter(),
+)
 
 _ADAPTER_OF = {
     language: adapter for adapter in ADAPTERS for language in adapter.languages
