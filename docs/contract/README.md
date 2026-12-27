@@ -4,7 +4,7 @@ The three artifacts share one repository identity and one snapshot identity:
 the `repository` name and `commit_hash` are identical in all files. `code.json`
 `evidence.json`, and `graph.json` also include `repository_path` as the local
 path used for collection. That path is informational and is not an identifier.
-All three artifacts share schema version `1.4` and the same UTC `generated_at`
+All three artifacts share schema version `1.5` and the same UTC `generated_at`
 timestamp.
 
 ## Artifacts
@@ -56,6 +56,47 @@ must identify the same run. Reports without matching sidecar metadata are
 rejected. Test-result and coverage reports are currently rejected for isolated
 worktree snapshots because they need snapshot-specific run metadata.
 
+## Languages
+
+| Language | Files | Linked by |
+|---|---|---|
+| Python | `.py`, `.pyw` | Imports and packages, as described below |
+| JavaScript, JSX, TypeScript, TSX | `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx` | ES and CommonJS imports, `tsconfig.json` paths, workspace packages |
+| Java, Kotlin | `.java`, `.kt`, `.kts` | Packages and imports, also between the two |
+| C# | `.cs` | Namespaces, `using`, project files |
+| Go | `.go` | Packages and `go.mod` |
+| Rust | `.rs` | The module tree from `Cargo.toml` and `mod` |
+| Swift | `.swift` | Targets of `Package.swift` |
+| PHP | `.php` | Namespaces and `use` |
+| Ruby | `.rb` | Global constants and `require` |
+| C, C++ | `.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hh`, `.hpp`, `.hxx` | What the file `#include`s |
+| Shell | `.sh`, `.bash` | `source` |
+| HTML | `.html`, `.htm` | Scripts and stylesheets |
+| CSS, SCSS, Sass, Less | `.css`, `.scss`, `.sass`, `.less` | `@import`, `@use`, `@forward` |
+
+- Links are only made if the code allows one answer. A call on a value whose type
+  the code does not state, or on the result of another call, stays `unresolved`.
+  Overloads that differ only in parameter types are `ambiguous`. Nothing is compiled,
+  and dependencies are not read.
+- A `.h` file has the language of the files that include it. If that does not decide
+  it, C++ syntax does; otherwise it stays `ambiguous` and is not analyzed.
+- An import of a namespace, or of all names in a package, has no single target and
+  stays `unresolved` (C#, Swift, `import a.*` in Java and Kotlin). An import of a Go
+  package leads to every file of it.
+- C and C++ macros are not expanded, and all branches of an `#if` count. If macros
+  make a file unreadable, they are ignored where they surround declarations. The
+  stored source and positions are always those of the original file.
+- Some grammars reject valid new syntax. Such files are listed in `incomplete_files`,
+  and the rest of the file is still analyzed.
+- In a Kotlin block such as `cart.apply { add() }`, names belong to `cart` first. If its
+  type is not known, they stay `unresolved`. The same goes for `this` in a JavaScript
+  `function` that is passed to another one.
+- Tests are found for pytest, Jest, Vitest, Mocha, JUnit, xUnit, NUnit,
+  MSTest, Go, Rust, XCTest, Swift Testing, PHPUnit, RSpec, Minitest, GoogleTest,
+  Catch2 and Boost.Test. Test results, coverage, and links by name are only collected
+  for pytest.
+- Repositories with symbolic links or Git submodules are rejected.
+
 ## Identity and locations
 
 - `snapshot_id` identifies the analyzed content: `commit:<sha>` for a committed
@@ -84,7 +125,7 @@ worktree snapshots because they need snapshot-specific run metadata.
   report files. `graph.json` contains normalized names, paths, relationships,
   and source hashes, but no raw source ranges.
 - Content strings in all three artifacts and decoded source ranges are checked
-  by the `evomind-secret-v2` rules. Structural IDs, hashes, repository identity,
+  by the `evomind-secret-v4` rules. Structural IDs, hashes, repository identity,
   and path fields are left unchanged to preserve identity and provenance.
   Recognized values are replaced with `[REDACTED]`; source ranges remain
   base64-encoded after redaction. Each artifact's `source_redaction` metadata
@@ -99,7 +140,9 @@ worktree snapshots because they need snapshot-specific run metadata.
     name, such as `api_key` or `token`;
   - unquoted `.env`-style values of 16 or more characters that contain a digit;
   - defaults in `os.getenv("DB_PASSWORD", "...")`, and passwords in URLs and
-    database connection strings.
+    database connection strings;
+  - the same in the notations of the other languages, such as `password := "..."`,
+    `'password' => '...'`, `#define DB_PASSWORD "..."` and `export DB_PASSWORD=...`.
 
   Names that only contain such a word, such as `password_field`, and
   placeholders such as `${DB_PASSWORD}` are kept.
@@ -119,7 +162,7 @@ worktree snapshots because they need snapshot-specific run metadata.
   repository-source upload or external secret scanning.
 - Decorator names and parsed pytest fixture/parameterization attributes are
   retained from the extractor. Detection is separate from parser support:
-  only Python source files have `parser.supported: true` and a parser result.
+  only files of the languages above have `parser.supported: true` and a parser result.
 - Each file in `code.json` has an `origin` with a `kind` of `first_party`,
   `generated`, or `vendored`, and a `reason`. It is based on conventions:
   directory names such as `vendor` or `node_modules`, suffixes such as
@@ -127,7 +170,7 @@ worktree snapshots because they need snapshot-specific run metadata.
   analyzed, so consumers must filter on `origin` to leave them out. Files that
   follow no known convention are reported as `first_party`.
 - Typed parameters record their name, kind, and annotation.
-- Cross-file resolution treats directories without `__init__.py` as namespace
+- For Python, cross-file resolution treats directories without `__init__.py` as namespace
   package directories unless a same-named `.py` module conflicts. Namespace
   portions sharing a package name under multiple top-level source directories
   are indexed under that name; a regular package takes precedence over
@@ -159,7 +202,10 @@ observed.
 `incomplete_files` maps a `partial` collection to the repository-relative paths
 it could not fully read. It is `{}` if there are none. Only `partial` collections
 may be listed, and a listed collection has at least one path. A file with a syntax
-error makes `code`, `dependencies`, and `tests` partial, and is listed under each.
+error makes `code`, `dependencies`, and `tests` partial, and is listed under each. So
+does a file that could not be analyzed at all, for example because its code is nested
+thousands of levels deep. Its result has only the module, `success: false` and no
+`errors`, and the command line prints the reason. The other files are not affected.
 
 The graph store upserts facts of `complete` and `partial` collections. It closes a
 missing fact only if all of its collections show that it is gone:
@@ -217,12 +263,32 @@ maps are not used as Neo4j properties. The complete occurrence payloads remain
 in the code artifact, while graph relationship properties carry arrays of
 relationship IDs and serialized locations for provenance.
 
-The shared artifact and graph schema version is `1.4`. Graph facts passed with
+The shared artifact and graph schema version is `1.5`. Graph facts passed with
 `--facts` must use exactly this version and include `collection_statuses`. Facts
 whose collection is not marked `complete` or `partial` could not be stored, so the
 file is rejected before anything is written. Version 1.4 added
-`incomplete_files`, file `origin`, and the evidence properties above; export 1.3
-files again.
+`incomplete_files`, file `origin`, and the evidence properties above. Version 1.5
+added languages other than Python and these graph properties; export older files again:
+
+| Property | On | Meaning |
+|---|---|---|
+| `language` | Module, Class, Function, Method, Test | A name from the language detection, such as `typescript` |
+| `kind` | Module, Class, Function, Method | What the language calls it. A `Class` node can be an `interface`, `struct`, `trait`, `enum` or `type` |
+| `ecosystem` | ExternalModule | Where the module comes from, such as `python`, `npm` or `jvm` |
+| `framework` | Test | Such as `pytest`, `junit` or `rspec` |
+| `test_id` | Test | The test's file and name |
+
+The graph store refuses a snapshot with an older schema version than the one that a
+repository's graph was stored with, because the older program would close facts that it
+does not know. Programs from before this check still overwrite newer graphs, so everyone
+who writes to the same database must update.
+
+Functions and methods with the same name in one file, such as overloads, include their
+parameters in their identifier, except in Python. So a new overload does not take the
+identifier of another. A function gets a new identifier when its first overload is added.
+
+The identifiers of Python facts did not change. An external module that is not a
+Python one is identified as `external:<ecosystem>:<name>`.
 
 Isolated worktree snapshots are export artifacts, not Git history commits.
 The current Neo4j versioned store rejects them rather than recording their

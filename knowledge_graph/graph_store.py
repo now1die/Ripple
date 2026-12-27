@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections import defaultdict
 from collections.abc import Iterator
@@ -29,6 +30,11 @@ _BATCH_SIZE = 5000
 def _batches(rows: list[dict[str, object]]) -> Iterator[list[dict[str, object]]]:
     for start in range(0, len(rows), _BATCH_SIZE):
         yield rows[start : start + _BATCH_SIZE]
+
+
+def _version_order(version: str) -> tuple[int, ...]:
+    """Return a key that sorts "1.10" after "1.9"."""
+    return tuple(int(part) for part in re.findall(r"\d+", version))
 
 
 def _upsert(variable: str) -> str:
@@ -128,6 +134,8 @@ class GraphStore:
                 f"expected {expected_latest}, found {latest}."
             )
 
+        cls._refuse_older_schema(transaction, snapshot)
+
         if latest is None:
             stored = StoredCommit(snapshot.commit_hash, 0)
         elif latest.commit_hash == snapshot.commit_hash:
@@ -180,6 +188,28 @@ class GraphStore:
         cls._write_edges(transaction, snapshot, parameters)
         cls._close_missing(transaction, parameters)
         return stored
+
+    @staticmethod
+    def _refuse_older_schema(
+        transaction: ManagedTransaction, snapshot: GraphSnapshot
+    ) -> None:
+        """Refuse a snapshot from an older version of this program.
+
+        That version may not know facts that a newer one stored, such as code in more
+        languages, and would close them as if they had been deleted.
+        """
+        records = transaction.run(
+            "MATCH (:Repository {uid: $repository})-[:HAS_COMMIT]->(c:Commit) "
+            "RETURN collect(DISTINCT c.schema_version) AS versions",
+            repository=snapshot.repository,
+        ).single(strict=True)
+        newest = max(records["versions"], key=_version_order, default=None)
+        if newest and _version_order(newest) > _version_order(snapshot.schema_version):
+            raise GraphStoreError(
+                f"The graph of {snapshot.repository!r} was stored with schema version "
+                f"{newest}, and this snapshot has the older {snapshot.schema_version}. "
+                "Update this program and export the repository again."
+            )
 
     @staticmethod
     def _write_nodes(

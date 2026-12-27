@@ -17,12 +17,12 @@ from collections import defaultdict
 from pathlib import PurePosixPath
 
 from extraction.ast_extractor import CodeEntity, Relationship
+from extraction.languages import adapter_for
 from knowledge_graph.entity_ids import file_uid, node_uid, validate_repository_name
 from knowledge_graph.model import GraphEdge, GraphNode, GraphSnapshot, PropertyValue
 from knowledge_graph.schema import ENTITY_LABELS
 from ingestion.pipeline import RepositoryAnalysisResult
 
-_EXTRACTOR = "tree-sitter-python"
 _DOTTED_NAME = re.compile(r"[^\W\d]\w*(\.[^\W\d]\w*)*")
 _EXPRESSION = "<expression>"
 
@@ -39,19 +39,29 @@ def _name_or_placeholder(value: object) -> str:
     return _EXPRESSION
 
 
-def _entity_properties(entity: CodeEntity) -> dict[str, PropertyValue]:
+def _extractor_name(language: str) -> str:
+    adapter = adapter_for(language)
+    if adapter is None:
+        raise ValueError(f"No adapter for language {language!r}.")
+    return adapter.extractor_name(language)
+
+
+def _entity_properties(entity: CodeEntity, language: str) -> dict[str, PropertyValue]:
     attributes = entity.attributes
     decorators = attributes.get("decorators") or []
     properties: dict[str, PropertyValue] = {
         "name": _text(entity.name),
         "qualified_name": _text(entity.qualified_name),
         "file_path": _text(entity.file_path),
+        "language": language,
+        # What the language calls it, such as "interface" for a Class node.
+        "kind": attributes.get("kind") or entity.type,
         "start_line": entity.start_line,
         "end_line": entity.end_line,
         "start_column": entity.start_column,
         "end_column": entity.end_column,
         "source_hash": hashlib.sha256(entity.source_range).hexdigest(),
-        "extractors": [_EXTRACTOR],
+        "extractors": [_extractor_name(language)],
         "collection": "code",
     }
     if entity.type != "module":
@@ -68,6 +78,18 @@ def _entity_properties(entity: CodeEntity) -> dict[str, PropertyValue]:
         properties["is_parameterized_test"] = attributes["is_parameterized_test"]
         properties["parameter_count"] = len(attributes["parameters"])
     return properties
+
+
+def external_module_uid(repository: str, relationship: Relationship) -> str:
+    """Return the identifier of the module outside the repository that is imported.
+
+    Languages other than Python include their ecosystem, because npm and Python
+    packages can have the same name.
+    """
+    attributes = relationship.attributes
+    if module := attributes.get("external_module"):
+        return node_uid(repository, f"external:{attributes['ecosystem']}:{module}")
+    return node_uid(repository, f"external:{attributes.get('imported_module')}")
 
 
 def _import_target(relationship: Relationship) -> str:
@@ -137,6 +159,8 @@ def build_snapshot(
         tuple[str, str, str, str], list[str]
     ] = defaultdict(list)
     claim_locations: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    # Node -> the extractor that its facts come from.
+    extractor_of: dict[str, str] = {}
 
     for file in analysis.files:
         path = _text(file.file_path)
@@ -163,16 +187,20 @@ def build_snapshot(
         edge_lines[("CONTAINS", repository, uid_of_file)] = []
         if extraction is None:
             continue
+        language = extraction.parse_status.language
+        extractor_of[uid_of_file] = _extractor_name(language)
         for entity in extraction.entities:
             uid = node_uid(repository, entity.id)
             nodes[uid] = GraphNode(
-                uid, ENTITY_LABELS[entity.type], _entity_properties(entity)
+                uid, ENTITY_LABELS[entity.type], _entity_properties(entity, language)
             )
+            extractor_of[uid] = extractor_of[uid_of_file]
             edge_key = ("DEFINES", uid_of_file, uid)
             edge_lines[edge_key].append(entity.start_line)
 
     local_names = _local_top_level_names([file.file_path for file in analysis.files])
     for extraction in analysis.extraction_results:
+        is_python = extraction.parse_status.language == "python"
         for relationship in extraction.relationships:
             source_uid = node_uid(repository, relationship.source_entity_id)
             line = relationship.start_line
@@ -186,17 +214,33 @@ def build_snapshot(
                 continue
 
             if relationship.type == "IMPORTS":
-                module = _external_module(relationship, local_names)
+                if is_python:
+                    module = _external_module(relationship, local_names)
+                    details: dict[str, PropertyValue] = {
+                        "ecosystem": "python",
+                        "is_standard_library": (
+                            module.split(".")[0] in sys.stdlib_module_names
+                            if module is not None
+                            else None
+                        ),
+                    }
+                else:
+                    module = relationship.attributes.get("external_module")
+                    details = {
+                        "ecosystem": relationship.attributes.get("ecosystem"),
+                        "is_standard_library": relationship.attributes.get(
+                            "is_standard_library"
+                        ),
+                    }
                 if module is not None:
-                    target_uid = node_uid(repository, f"external:{module}")
+                    target_uid = external_module_uid(repository, relationship)
                     nodes[target_uid] = GraphNode(
                         target_uid,
                         "ExternalModule",
                         {
                             "name": module,
-                            "is_standard_library": module.split(".")[0]
-                            in sys.stdlib_module_names,
-                            "extractors": [_EXTRACTOR],
+                            **details,
+                            "extractors": [extractor_of[source_uid]],
                             "collection": "code",
                         },
                     )
@@ -206,6 +250,9 @@ def build_snapshot(
                     edge_locations[edge_key].append(source_location)
                     continue
                 target = _import_target(relationship)
+            elif relationship.type == "CALLS" and not is_python:
+                # The path has only names in it, so it cannot contain literals.
+                target = relationship.attributes["target_path"] or _EXPRESSION
             else:
                 attribute = (
                     "callable_name" if relationship.type == "CALLS" else "base_name"
@@ -237,7 +284,7 @@ def build_snapshot(
                 "status": status,
                 "lines": sorted(lines),
                 "file_path": nodes[source_uid].properties["file_path"],
-                "extractors": [_EXTRACTOR],
+                "extractors": [extractor_of[source_uid]],
                 "collection": "code",
                 "relationship_ids": sorted(claim_relationships[
                     (claim_type, source_uid, target, status)
@@ -247,6 +294,7 @@ def build_snapshot(
                 ]),
             },
         )
+        extractor_of[uid] = extractor_of[source_uid]
         edge_lines[("ABOUT", uid, source_uid)] = []
 
     incomplete_files = sorted(_text(path) for path in analysis.incomplete_files)
@@ -265,7 +313,9 @@ def build_snapshot(
                         target_uid if source_uid == repository else source_uid
                     ].properties["file_path"],
                     "lines": sorted(lines),
-                    "extractors": ["git" if source_uid == repository else _EXTRACTOR],
+                    "extractors": [
+                        "git" if source_uid == repository else extractor_of[source_uid]
+                    ],
                     "collection": "code",
                     "relationship_ids": sorted(
                         edge_relationships[(edge_type, source_uid, target_uid)]

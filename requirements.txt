@@ -1,5 +1,21 @@
-tree-sitter
-tree-sitter-python
+# The grammars decide what the graph contains, so their versions are fixed. After changing
+# one, run the tests and compare the graph of a real repository.
+tree-sitter==0.27.0
+tree-sitter-python==0.25.0
+tree-sitter-javascript==0.25.0
+tree-sitter-typescript==0.23.2
+tree-sitter-html==0.23.2
+tree-sitter-java==0.23.5
+tree-sitter-go==0.25.0
+tree-sitter-kotlin==1.1.0
+tree-sitter-c-sharp==0.25.1
+tree-sitter-php==0.26.0
+tree-sitter-rust==0.24.2
+tree-sitter-swift==0.7.4
+tree-sitter-ruby==0.23.1
+tree-sitter-c==0.24.2
+tree-sitter-cpp==0.23.4
+tree-sitter-bash==0.25.1
 pytest
 pytest-cov>=5,<8
 jsonschema>=4.21,<5

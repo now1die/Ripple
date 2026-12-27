@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from extraction.cross_file_resolver import resolve_cross_file_relationships
-from ingestion import pipeline
+from extraction.languages import python as python_adapter
 from ingestion.pipeline import (
     RepositoryAnalysisError,
     RepositoryAnalysisResult,
@@ -159,7 +159,7 @@ def test_repository_with_no_python_files_is_not_parsed(
             f"Unexpected parser call for {language}: {source!r}"
         )
 
-    monkeypatch.setattr(pipeline, "parse_source", fail_parser)
+    monkeypatch.setattr(python_adapter, "parse_source", fail_parser)
     result = analyze_repository(repository)
 
     assert len(result.files) == 3
@@ -188,7 +188,7 @@ def test_reports_invalid_repository_paths(
         analyze_repository(path)
 
 
-def test_reports_python_parser_failures_with_file_context(
+def test_records_parser_failures_with_file_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -200,17 +200,12 @@ def test_reports_python_parser_failures_with_file_context(
         assert language == "python"
         raise RuntimeError("simulated parser failure")
 
-    monkeypatch.setattr(pipeline, "parse_source", fail_parser)
+    monkeypatch.setattr(python_adapter, "parse_source", fail_parser)
 
-    with pytest.raises(
-        RepositoryAnalysisError,
-        match=r"Python parsing for 'module.py': simulated parser failure",
-    ) as error:
-        analyze_repository(repository)
+    [failed] = analyze_repository(repository).failed_files
 
-    assert error.value.stage == "Python parsing"
-    assert error.value.file_path == "module.py"
-    assert isinstance(error.value.__cause__, RuntimeError)
+    assert failed.file_path == "module.py"
+    assert failed.failure == "RuntimeError: simulated parser failure"
 
 
 def test_invokes_existing_resolver_with_extractions(
@@ -226,7 +221,7 @@ def test_invokes_existing_resolver_with_extractions(
         observed.append(len(extraction_tuple))
         return resolve_cross_file_relationships(extraction_tuple)
 
-    monkeypatch.setattr(pipeline, "resolve_cross_file_relationships", track_resolver)
+    monkeypatch.setattr(python_adapter, "resolve_cross_file_relationships", track_resolver)
 
     result = analyze_repository(repository)
 
@@ -244,7 +239,7 @@ def test_cli_prints_repository_summary(tmp_path: Path, capsys: pytest.CaptureFix
     assert exit_code == 0
     assert f"Commit: {commit_hash}" in captured.out
     assert "Tracked files: 1" in captured.out
-    assert "Python files analyzed: 1" in captured.out
+    assert "Files analyzed: 1" in captured.out
     assert captured.err == ""
 
 
@@ -271,4 +266,4 @@ def test_main_module_runs_from_the_command_line(tmp_path: Path) -> None:
 
     assert completed.returncode == 0
     assert f"Commit: {commit_hash}" in completed.stdout
-    assert "Python files analyzed: 1" in completed.stdout
+    assert "Files analyzed: 1" in completed.stdout
