@@ -7,6 +7,7 @@ import pytest
 
 from gnn.change_labels import generate_function_labels
 from gnn.commit_diff import MergeCommitError
+from gnn.function_history import _match_score, read_historical_python
 
 
 def _git(repository: Path, *arguments: str) -> str:
@@ -112,6 +113,23 @@ def test_likely_rename_is_matched_across_file_paths(tmp_path: Path) -> None:
     assert label.target_function_identity == "function:new_module.new_name"
     assert label.parent_changed_ranges
     assert label.target_changed_ranges
+    selected_candidates = [
+        candidate
+        for candidate in label.match_candidates
+        if candidate.match_status == "selected"
+    ]
+    assert len(selected_candidates) == 2
+    assert {
+        (candidate.revision_side, candidate.function_type, candidate.qualified_name)
+        for candidate in selected_candidates
+    } == {
+        ("parent", "function", "old_module.old_name"),
+        ("target", "function", "new_module.new_name"),
+    }
+    assert all(
+        candidate.match_score == label.match_score
+        for candidate in selected_candidates
+    )
 
 
 def test_renamed_function_with_executable_change_is_positive(
@@ -408,6 +426,7 @@ def test_unrelated_addition_and_deletion_are_unmatched_without_scores(
     assert deleted.label == added.label == "positive"
     assert deleted.match_status == added.match_status == "unmatched"
     assert deleted.match_score is added.match_score is None
+    assert deleted.match_candidates == added.match_candidates == ()
 
 
 def test_identical_functions_in_different_files_do_not_confuse_a_move(
@@ -668,3 +687,121 @@ def test_merge_commits_are_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(MergeCommitError):
         generate_function_labels(str(repository), merge_commit)
+
+
+def test_ambiguous_candidates_retain_scores_and_deterministic_order(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(
+        repository,
+        "sample.py",
+        "def cat(value):\n"
+        "    return value + 1\n\n"
+        "def dog(value):\n"
+        "    return value + 1\n",
+    )
+    parent = _commit(repository, "parent")
+    _write(repository, "sample.py", "def fox(value):\n    return value + 1\n")
+    commit = _commit(repository, "ambiguous candidates")
+
+    result = generate_function_labels(str(repository), commit)
+    fox = _label_for(result, "function:sample.fox")
+    parent_functions = read_historical_python(
+        str(repository), parent, "sample.py"
+    ).functions
+    target_fox = next(
+        function
+        for function in read_historical_python(
+            str(repository), commit, "sample.py"
+        ).functions
+        if function.qualified_name == "sample.fox"
+    )
+    candidates = fox.match_candidates
+
+    assert fox.label == "unknown"
+    assert fox.match_status == "ambiguous"
+    assert len(candidates) == 2
+    assert all(candidate.match_status == "ambiguous" for candidate in candidates)
+    assert all(candidate.revision_side == "parent" for candidate in candidates)
+    assert all(candidate.reason for candidate in candidates)
+    assert list(candidates) == sorted(
+        candidates,
+        key=lambda candidate: (
+            -candidate.match_score,
+            candidate.revision_side,
+            candidate.file_path,
+            candidate.function_type,
+            candidate.qualified_name,
+        ),
+    )
+    for candidate in candidates:
+        parent_function = next(
+            function
+            for function in parent_functions
+            if function.qualified_name == candidate.qualified_name
+        )
+        assert candidate.match_score == pytest.approx(
+            _match_score(parent_function, target_fox)
+        )
+
+    for identity in ("function:sample.cat", "function:sample.dog"):
+        label = _label_for(result, identity)
+        assert label.label == "unknown"
+        assert label.match_status == "ambiguous"
+        assert len(label.match_candidates) == 1
+        assert label.match_candidates[0].match_status == "ambiguous"
+        assert label.match_candidates[0].match_score == label.match_score
+
+
+def test_nested_function_ambiguity_retains_candidates_and_stays_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(
+        repository,
+        "sample.py",
+        "def outer(value):\n"
+        "    def alpha(item):\n"
+        "        return item + 1\n"
+        "    def beta(item):\n"
+        "        return item + 1\n"
+        "    return alpha(value) + beta(value)\n",
+    )
+    _commit(repository, "parent")
+    _write(
+        repository,
+        "sample.py",
+        "def outer(value):\n"
+        "    def gamma(item):\n"
+        "        return item + 1\n"
+        "    return gamma(value) * 2\n",
+    )
+    commit = _commit(repository, "rename nested functions ambiguously")
+
+    result = generate_function_labels(str(repository), commit)
+    nested_labels = [
+        label
+        for label in result.labels
+        if label.function_identity in {
+            "function:sample.outer.alpha",
+            "function:sample.outer.beta",
+            "function:sample.outer.gamma",
+        }
+    ]
+    gamma = _label_for(result, "function:sample.outer.gamma")
+
+    assert len(nested_labels) == 3
+    assert all(label.label == "unknown" for label in nested_labels)
+    assert all(
+        label.change_category == "ambiguous_match" for label in nested_labels
+    )
+    assert all(label.match_status == "ambiguous" for label in nested_labels)
+    assert len(gamma.match_candidates) == 2
+    assert {
+        candidate.qualified_name for candidate in gamma.match_candidates
+    } == {"sample.outer.alpha", "sample.outer.beta"}
+    assert all(
+        candidate.match_status == "ambiguous"
+        for candidate in gamma.match_candidates
+    )

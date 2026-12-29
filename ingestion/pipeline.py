@@ -24,7 +24,9 @@ from ingestion.language_detector import (
     detect_origin,
 )
 from ingestion.repository_loader import (
+    CommitSnapshotMetadata,
     RepositorySnapshot,
+    load_commit_snapshot,
     load_repository,
     load_tree_snapshot,
 )
@@ -69,6 +71,7 @@ class RepositoryAnalysisResult:
     snapshot_kind: Literal["committed", "isolated_worktree"] = "committed"
     base_commit_hash: str | None = None
     snapshot_provenance: dict[str, object] | None = None
+    snapshot_verification: CommitSnapshotMetadata | None = None
 
     @property
     def extraction_results(self) -> tuple[ExtractionResult, ...]:
@@ -99,12 +102,32 @@ class RepositoryAnalysisResult:
 
     @property
     def incomplete_files(self) -> tuple[str, ...]:
-        """Return files whose code may be missing: unreadable or with syntax errors."""
-        return tuple(
+        """Return source paths with missing, unsupported or partial analysis."""
+        incomplete = {
             file.file_path
-            for file in self.analyzed_files
-            if file.extraction_result.parse_status.has_error
-        )
+            for file in self.files
+            if _file_has_incomplete_source_coverage(
+                file.detection,
+                file.extraction_result,
+                file.failure,
+            )
+        }
+        if self.snapshot_provenance is not None:
+            excluded_paths = self.snapshot_provenance.get("excluded_paths", ())
+            if not isinstance(excluded_paths, (list, tuple)):
+                raise ValueError("Snapshot excluded_paths must be a list of paths.")
+            for path in excluded_paths:
+                if not isinstance(path, str) or not path:
+                    raise ValueError(
+                        "Snapshot excluded_paths must contain non-empty paths."
+                    )
+                if _file_has_incomplete_source_coverage(
+                    detect_language(path),
+                    None,
+                    None,
+                ):
+                    incomplete.add(path)
+        return tuple(sorted(incomplete))
 
 
     @property
@@ -119,6 +142,26 @@ _CPP_SYNTAX = re.compile(
     re.MULTILINE,
 )
 _OBJECTIVE_C = re.compile(rb"^\s*(?:@interface|@protocol|#\s*import\b)", re.MULTILINE)
+
+
+def _file_has_incomplete_source_coverage(
+    detection: LanguageDetection,
+    extraction_result: ExtractionResult | None,
+    failure: str | None,
+) -> bool:
+    if failure is not None or detection.category in {"ambiguous", "unknown"}:
+        return True
+
+    adapter = adapter_for(detection.language)
+    if detection.category == "source" and adapter is None:
+        return True
+    if adapter is not None and extraction_result is None:
+        return True
+    if extraction_result is None:
+        return False
+
+    status = extraction_result.parse_status
+    return status.has_error or not status.success
 
 
 def detect_header_languages(contents: Mapping[str, bytes]) -> dict[str, LanguageDetection]:
@@ -306,6 +349,37 @@ def analyze_repository(
     )
 
 
+def analyze_commit(
+    repository_path: str | Path,
+    commit_reference: str,
+) -> RepositoryAnalysisResult:
+    """Analyze a verified historical commit without checking it out."""
+    snapshot = load_commit_snapshot(repository_path, commit_reference)
+    verification = snapshot.verification
+    if verification is None:
+        raise RepositoryAnalysisError(
+            "snapshot verification",
+            "The historical commit loader returned no verification metadata.",
+        )
+    provenance = {
+        "base_ref": verification.commit_sha,
+        "included_paths": [entry.path for entry in verification.tree_manifest],
+        "blob_manifest": [
+            entry.to_provenance_dict() for entry in verification.tree_manifest
+        ],
+        "excluded_paths": [],
+        "deleted_paths": [],
+    }
+    return _analyze_snapshot(
+        Path(repository_path),
+        snapshot,
+        snapshot_kind="committed",
+        base_commit_hash=verification.commit_sha,
+        snapshot_provenance=provenance,
+        snapshot_verification=verification,
+    )
+
+
 def analyze_tree_snapshot(
     repository_path: str | Path,
     git_object_repository_path: str | Path,
@@ -335,6 +409,7 @@ def _analyze_snapshot(
     snapshot_kind: Literal["committed", "isolated_worktree"],
     base_commit_hash: str,
     snapshot_provenance: dict[str, object] | None = None,
+    snapshot_verification: CommitSnapshotMetadata | None = None,
 ) -> RepositoryAnalysisResult:
     headers = detect_header_languages(snapshot.files)
     analyzed_files = tuple(
@@ -347,7 +422,7 @@ def _analyze_snapshot(
     )
     resolved_files = _link_files(analyzed_files, snapshot.files)
 
-    return RepositoryAnalysisResult(
+    analysis = RepositoryAnalysisResult(
         repository_path=repository_path,
         commit_hash=snapshot.commit_hash,
         files=resolved_files,
@@ -355,4 +430,17 @@ def _analyze_snapshot(
         snapshot_kind=snapshot_kind,
         base_commit_hash=base_commit_hash,
         snapshot_provenance=snapshot_provenance,
+        snapshot_verification=snapshot_verification,
     )
+    if snapshot_verification is not None:
+        completeness_status = (
+            "incomplete" if analysis.incomplete_files else "complete"
+        )
+        analysis = replace(
+            analysis,
+            snapshot_verification=replace(
+                snapshot_verification,
+                completeness_status=completeness_status,
+            ),
+        )
+    return analysis

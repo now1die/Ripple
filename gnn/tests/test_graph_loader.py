@@ -69,7 +69,7 @@ def _graph(
         "nodes": nodes or [],
         "edges": edges or [],
     }
-    if version == "1.3":
+    if version in {"1.3", "1.4", "1.5"}:
         document.update(
             {
                 "repository_path": "fixture",
@@ -80,6 +80,67 @@ def _graph(
                     "redacted_occurrences": 0,
                     "custom_values_configured": 0,
                 },
+            }
+        )
+    if version in {"1.4", "1.5"}:
+        document["incomplete_files"] = {}
+    return document
+
+
+def _companion_v15(role: str) -> dict[str, object]:
+    document: dict[str, object] = {
+        "schema_version": "1.5",
+        "repository": _REPOSITORY,
+        "repository_path": "fixture",
+        "commit_hash": _COMMIT,
+        "generated_at": "2026-01-01T00:00:00Z",
+        "snapshot_id": f"commit:{_COMMIT}",
+        "snapshot_kind": "committed",
+        "base_commit_hash": _COMMIT,
+        "snapshot_provenance": {
+            "base_ref": None,
+            "included_paths": [],
+            "blob_manifest": [],
+            "excluded_paths": [],
+            "deleted_paths": [],
+        },
+        "collection_statuses": dict(_COLLECTION_STATUSES),
+        "incomplete_files": {},
+        "source_redaction": {
+            "enabled": True,
+            "ruleset": "test-rules",
+            "redacted_occurrences": 0,
+            "custom_values_configured": 0,
+        },
+    }
+    if role == "code":
+        document["files"] = []
+    else:
+        document.update(
+            {
+                "tests": {
+                    "status": "not_collected",
+                    "items": [],
+                    "links": [],
+                },
+                "test_results": {
+                    "status": "not_collected",
+                    "runs": [],
+                    "observations": [],
+                },
+                "coverage": {
+                    "status": "not_collected",
+                    "evidence": [],
+                    "test_links": [],
+                },
+                "dependencies": {"status": "not_collected", "edges": []},
+                "history": {
+                    "status": "not_collected",
+                    "commits": [],
+                    "references": [],
+                    "edges": [],
+                },
+                "evidence": {"status": "not_collected", "items": []},
             }
         )
     return document
@@ -351,6 +412,350 @@ def test_accepts_schema_13_graph_and_companions(tmp_path: Path) -> None:
     }
 
 
+def test_accepts_schema_15_graph_and_preserves_language_properties(
+    tmp_path: Path,
+) -> None:
+    file_node_uid = node_uid(_REPOSITORY, "file:src/main.rs")
+    function_uid = node_uid(_REPOSITORY, "function:src.main.run")
+    test_uid = node_uid(_REPOSITORY, "test:tests/run.rs::works")
+    external_uid = node_uid(_REPOSITORY, "external:npm:sample")
+    current_commit_uid = commit_uid(_REPOSITORY, _COMMIT)
+    graph = _graph(
+        version="1.5",
+        nodes=[
+            _node(file_node_uid, "File", {"file_path": "src/main.rs"}),
+            _node(
+                function_uid,
+                "Function",
+                {
+                    "language": "rust",
+                    "kind": "function",
+                    "parameters": ["value: i32", "flag: bool"],
+                    "return_type": "Result<(), Error>",
+                },
+            ),
+            _node(
+                test_uid,
+                "Test",
+                {"framework": "cargo test", "test_id": "tests/run.rs::works"},
+            ),
+            _node(
+                external_uid,
+                "ExternalModule",
+                {"name": "sample", "ecosystem": "npm"},
+            ),
+        ],
+        edges=[
+            _edge("CONTAINS", _REPOSITORY, file_node_uid),
+            _edge(
+                "DEFINES",
+                file_node_uid,
+                function_uid,
+                {"source_locations": ['{"file_path":"src/main.rs","start_line":1}']},
+            ),
+            _edge("MODIFIES", current_commit_uid, file_node_uid),
+        ],
+    )
+
+    loaded = _load(tmp_path, graph)
+
+    assert loaded.metadata.schema_version == "1.5"
+    assert loaded.metadata.incomplete_files == {}
+    assert loaded.data["Function"].properties == [
+        {
+            "language": "rust",
+            "kind": "function",
+            "parameters": ["value: i32", "flag: bool"],
+            "return_type": "Result<(), Error>",
+        }
+    ]
+    assert loaded.data["Test"].properties == [
+        {"framework": "cargo test", "test_id": "tests/run.rs::works"}
+    ]
+    assert loaded.data["ExternalModule"].properties == [
+        {"name": "sample", "ecosystem": "npm"}
+    ]
+    assert loaded.data[("File", "DEFINES", "Function")].properties == [
+        {"source_locations": ['{"file_path":"src/main.rs","start_line":1}']}
+    ]
+    assert set(loaded.special_node_uids) == {_REPOSITORY, current_commit_uid}
+
+
+def test_preserves_nonempty_schema_15_incomplete_files(tmp_path: Path) -> None:
+    graph = _graph(version="1.5")
+    statuses = dict(_COLLECTION_STATUSES)
+    statuses["code"] = "partial"
+    graph["collection_statuses"] = statuses
+    graph["incomplete_files"] = {"code": ["src/broken.py", "src/partial.rs"]}
+
+    loaded = _load(tmp_path, graph)
+
+    assert loaded.metadata.collection_statuses == statuses
+    assert loaded.metadata.incomplete_files == {
+        "code": ("src/broken.py", "src/partial.rs")
+    }
+
+
+def test_accepts_schema_14_graph_and_preserves_incomplete_files(
+    tmp_path: Path,
+) -> None:
+    graph = _graph(version="1.4")
+    statuses = dict(_COLLECTION_STATUSES)
+    statuses["code"] = "partial"
+    graph["collection_statuses"] = statuses
+    graph["incomplete_files"] = {"code": ["src/broken.py"]}
+
+    loaded = _load(tmp_path, graph)
+
+    assert loaded.metadata.schema_version == "1.4"
+    assert loaded.metadata.collection_statuses == statuses
+    assert loaded.metadata.incomplete_files == {"code": ("src/broken.py",)}
+
+
+def test_schema_14_requires_incomplete_files(tmp_path: Path) -> None:
+    graph = _graph(version="1.4")
+    graph.pop("incomplete_files")
+
+    with pytest.raises(RippleGraphLoaderError, match="incomplete_files"):
+        _load(tmp_path, graph)
+
+
+def test_schema_14_validates_redaction_metadata(tmp_path: Path) -> None:
+    graph = _graph(version="1.4")
+    graph["source_redaction"] = {"enabled": True}
+
+    with pytest.raises(RippleGraphLoaderError, match="source_redaction.ruleset"):
+        _load(tmp_path, graph)
+
+
+@pytest.mark.parametrize(
+    ("incomplete_files", "code_status", "message"),
+    [
+        ("not-an-object", "partial", "expected an object"),
+        ({"unknown": ["src/file.py"]}, "partial", "unknown collection"),
+        ({"code": []}, "partial", "non-empty array"),
+        ({"code": [""]}, "partial", "non-empty strings"),
+        ({"code": ["src/file.py", "src/file.py"]}, "partial", "unique"),
+        ({"code": ["src/file.py"]}, "complete", "only be listed for a partial"),
+    ],
+)
+def test_rejects_malformed_schema_15_incomplete_files(
+    tmp_path: Path,
+    incomplete_files: object,
+    code_status: str,
+    message: str,
+) -> None:
+    graph = _graph(version="1.5")
+    statuses = dict(_COLLECTION_STATUSES)
+    statuses["code"] = code_status
+    graph["collection_statuses"] = statuses
+    graph["incomplete_files"] = incomplete_files
+
+    with pytest.raises(RippleGraphLoaderError, match=message):
+        _load(tmp_path, graph)
+
+
+def test_schema_15_requires_incomplete_files(tmp_path: Path) -> None:
+    graph = _graph(version="1.5")
+    graph.pop("incomplete_files")
+
+    with pytest.raises(RippleGraphLoaderError, match="incomplete_files"):
+        _load(tmp_path, graph)
+
+
+def test_accepts_schema_15_code_and_evidence_companions(tmp_path: Path) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.5"))
+    code_path = _write(tmp_path / "code.json", _companion_v15("code"))
+    evidence_path = _write(
+        tmp_path / "evidence.json", _companion_v15("evidence")
+    )
+
+    loaded = load_ripple_snapshot(
+        graph_path,
+        code_path=code_path,
+        evidence_path=evidence_path,
+    )
+
+    assert loaded.metadata.schema_version == "1.5"
+    assert loaded.metadata.companion_schema_versions == {
+        "code": "1.5",
+        "evidence": "1.5",
+    }
+
+
+def test_accepts_historical_schema_14_code_and_evidence_companions(
+    tmp_path: Path,
+) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.4"))
+    code = _companion_v15("code")
+    evidence = _companion_v15("evidence")
+    code["schema_version"] = "1.4"
+    evidence["schema_version"] = "1.4"
+
+    loaded = load_ripple_snapshot(
+        graph_path,
+        code_path=_write(tmp_path / "code.json", code),
+        evidence_path=_write(tmp_path / "evidence.json", evidence),
+    )
+
+    assert loaded.metadata.schema_version == "1.4"
+    assert loaded.metadata.companion_schema_versions == {
+        "code": "1.4",
+        "evidence": "1.4",
+    }
+
+
+def test_schema_14_code_companion_keeps_python_parser_contract(
+    tmp_path: Path,
+) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.4"))
+    code = _companion_v15("code")
+    code["schema_version"] = "1.4"
+    code_file = {
+        "path": "src/app.py",
+        "detection": {
+            "language": "python",
+            "category": "source",
+            "format": "python",
+        },
+        "origin": {"kind": "first_party", "reason": None},
+        "parser": {
+            "supported": True,
+            "attempted": True,
+            "name": "tree-sitter-python",
+            "result": {
+                "entities": [],
+                "relationships": [],
+                "parse_status": {
+                    "language": "python",
+                    "success": True,
+                    "has_error": False,
+                    "errors": [],
+                },
+            },
+        },
+    }
+    code["files"] = [code_file]
+
+    loaded = load_ripple_snapshot(
+        graph_path,
+        code_path=_write(tmp_path / "code.json", code),
+    )
+    assert loaded.metadata.companion_schema_versions == {"code": "1.4"}
+
+    code_file["parser"] = {
+        **code_file["parser"],
+        "name": "tree-sitter-javascript",
+    }
+    code["files"] = [code_file]
+
+    with pytest.raises(RippleGraphLoaderError, match="schema constraint"):
+        load_ripple_snapshot(
+            graph_path,
+            code_path=_write(tmp_path / "code.json", code),
+        )
+
+
+@pytest.mark.parametrize(
+    ("role", "field", "value", "message"),
+    [
+        ("code", "files", [{}], "required field 'detection' is missing"),
+        (
+            "evidence",
+            "tests",
+            {"status": "not_collected"},
+            "required field 'items' is missing",
+        ),
+        ("code", "generated_at", "not-a-date", "date-time"),
+    ],
+)
+def test_schema_15_companions_validate_nested_structures(
+    tmp_path: Path,
+    role: str,
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.5"))
+    companion = _companion_v15(role)
+    companion[field] = value
+    companion_path = _write(tmp_path / f"{role}.json", companion)
+
+    with pytest.raises(RippleGraphLoaderError, match=message):
+        load_ripple_snapshot(
+            graph_path,
+            code_path=companion_path if role == "code" else None,
+            evidence_path=companion_path if role == "evidence" else None,
+        )
+
+
+def test_schema_15_companion_requires_identity_fields(tmp_path: Path) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.5"))
+    code = _companion_v15("code")
+    code.pop("repository")
+
+    with pytest.raises(RippleGraphLoaderError, match="required field 'repository'"):
+        load_ripple_snapshot(
+            graph_path,
+            code_path=_write(tmp_path / "code.json", code),
+        )
+
+
+def test_schema_15_companions_require_and_validate_incomplete_files(
+    tmp_path: Path,
+) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.5"))
+    code = _companion_v15("code")
+    code.pop("incomplete_files")
+
+    with pytest.raises(RippleGraphLoaderError, match="incomplete_files"):
+        load_ripple_snapshot(
+            graph_path,
+            code_path=_write(tmp_path / "code.json", code),
+        )
+
+    code["incomplete_files"] = {"code": ["src/missing.rs"]}
+    with pytest.raises(RippleGraphLoaderError, match="partial collection"):
+        load_ripple_snapshot(
+            graph_path,
+            code_path=_write(tmp_path / "code.json", code),
+        )
+
+
+def test_schema_15_companion_collection_provenance_matches_graph(
+    tmp_path: Path,
+) -> None:
+    graph = _graph(version="1.5")
+    graph_statuses = dict(_COLLECTION_STATUSES)
+    graph_statuses["code"] = "partial"
+    graph["collection_statuses"] = graph_statuses
+    graph["incomplete_files"] = {"code": ["src/graph-missing.rs"]}
+    companion = _companion_v15("code")
+    companion["collection_statuses"] = graph_statuses
+    companion["incomplete_files"] = {"code": ["src/companion-missing.rs"]}
+
+    with pytest.raises(RippleGraphLoaderError, match="does not match graph snapshot"):
+        load_ripple_snapshot(
+            _write(tmp_path / "graph.json", graph),
+            code_path=_write(tmp_path / "code.json", companion),
+        )
+
+
+def test_schema_15_still_rejects_missing_relationship_endpoints(
+    tmp_path: Path,
+) -> None:
+    file_node_uid = node_uid(_REPOSITORY, "file:src/file.py")
+    missing_uid = node_uid(_REPOSITORY, "function:missing")
+    graph = _graph(
+        version="1.5",
+        nodes=[_node(file_node_uid, "File")],
+        edges=[_edge("DEFINES", file_node_uid, missing_uid)],
+    )
+
+    with pytest.raises(RippleGraphLoaderError, match="missing endpoint"):
+        _load(tmp_path, graph)
+
+
 @pytest.mark.parametrize(
     ("field", "mismatched_value"),
     [
@@ -397,6 +802,15 @@ def test_accepts_legacy_companion_versions_without_current_schema_validation(
         "code": "1.1",
         "evidence": "1.1",
     }
+
+
+def test_legacy_companion_may_omit_snapshot_identity(tmp_path: Path) -> None:
+    graph_path = _write(tmp_path / "graph.json", _graph(version="1.2"))
+    code_path = _write(tmp_path / "code.json", {"schema_version": "1.1"})
+
+    loaded = load_ripple_snapshot(graph_path, code_path=code_path)
+
+    assert loaded.metadata.companion_schema_versions == {"code": "1.1"}
 
 
 def test_rejects_unsupported_companion_schema_version(tmp_path: Path) -> None:

@@ -47,6 +47,24 @@ included path's Git mode and blob hash, so the file manifest remains verifiable
 after the temporary object database is removed. The tree is identified by its
 Git tree object ID; no commit or ref is created in the source repository.
 
+For an exact historical commit, Python callers can use
+`ingestion.pipeline.analyze_commit(repository_path, commit_reference)`. It
+resolves the reference to a full commit SHA, verifies the commit object's root
+tree, loads and hashes every blob, then analyzes those files through the normal
+language adapters without checking out the commit. The resulting analysis is
+marked `committed`; `analysis.snapshot_verification` exposes the commit SHA,
+root tree OID, sorted blob manifest, loaded file count, exclusions, unsupported
+entries, and completeness status. Existing `snapshot_provenance` in the
+schema-compatible artifacts carries the included paths and each path's mode
+and blob hash. Schema 1.5 is unchanged. Trees containing symlinks or submodules
+are rejected with an explicit unsupported-entry error rather than partially
+loaded.
+
+For graph code coverage, source files without a usable adapter, ambiguous or
+unknown file formats, parse/extraction failures, and source paths omitted by
+snapshot filters are listed in `incomplete_files`. Recognized documentation,
+data, configuration, and binary files are not treated as missing source.
+
 For committed snapshots, `--run-tests` runs tests from a temporary detached
 checkout of the analyzed commit. Alternatively, pass existing reports with
 `--junit` and `--coverage` with adjacent `test-run.json` sidecars. Each sidecar

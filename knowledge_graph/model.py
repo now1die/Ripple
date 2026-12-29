@@ -135,9 +135,9 @@ class GraphSnapshot:
     Edges may also start at the repository, or start or end at the snapshot's
     own commit, because the store creates those two nodes.
 
-    ``incomplete_files`` lists, for a ``partial`` collection, the only files it
-    could not fully read. Facts about other files can then still be closed. A
-    partial collection without a list may be missing anything.
+    ``incomplete_files`` lists, for a ``partial`` collection, the files that
+    could not be fully read or analyzed. Facts about other files can then still
+    be closed. A partial collection without a list may be missing anything.
     """
 
     repository: str

@@ -297,7 +297,7 @@ def build_snapshot(
         extractor_of[uid] = extractor_of[source_uid]
         edge_lines[("ABOUT", uid, source_uid)] = []
 
-    incomplete_files = sorted(_text(path) for path in analysis.incomplete_files)
+    incomplete_files = sorted({_text(path) for path in analysis.incomplete_files})
     return GraphSnapshot(
         repository=repository,
         commit_hash=analysis.commit_hash,

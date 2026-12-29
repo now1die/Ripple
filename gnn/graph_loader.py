@@ -8,10 +8,13 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from typing import TypeAlias
 
 import torch
+from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import SchemaError, ValidationError
 from torch_geometric.data import HeteroData
 
 from knowledge_graph.entity_ids import commit_uid
@@ -25,8 +28,15 @@ from knowledge_graph.schema import (
 GraphPath: TypeAlias = str | Path
 CanonicalEdgeType: TypeAlias = tuple[str, str, str]
 
-_GRAPH_SCHEMA_VERSIONS = frozenset({"1.2", "1.3"})
-_COMPANION_SCHEMA_VERSIONS = frozenset({"1.1", "1.2", "1.3"})
+_GRAPH_SCHEMA_VERSIONS = frozenset({"1.2", "1.3", "1.4", "1.5"})
+_COMPANION_SCHEMA_VERSIONS = frozenset({"1.1", "1.2", "1.3", "1.4", "1.5"})
+_SCHEMA_DIRECTORY = (
+    Path(__file__).resolve().parents[1] / "docs" / "contract" / "schemas"
+)
+_COMPANION_SCHEMA_FILES = {
+    "code": "code.schema.json",
+    "evidence": "evidence.schema.json",
+}
 _IDENTITY_FIELDS = (
     "repository",
     "commit_hash",
@@ -54,6 +64,8 @@ _GRAPH_V13_FIELDS = _GRAPH_COMMON_FIELDS | {
     "generated_at",
     "source_redaction",
 }
+_GRAPH_V14_FIELDS = _GRAPH_V13_FIELDS | {"incomplete_files"}
+_GRAPH_V15_FIELDS = _GRAPH_V13_FIELDS | {"incomplete_files"}
 _GRAPH_V12_OPTIONAL_FIELDS = frozenset(
     {"repository_path", "generated_at", "source_redaction"}
 )
@@ -127,6 +139,7 @@ class SnapshotMetadata:
     schema_version: str
     collection_statuses: dict[str, str] | None
     companion_schema_versions: dict[str, str] = field(default_factory=dict)
+    incomplete_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -293,7 +306,12 @@ def _validate_redaction_metadata(
     for key in sorted(missing):
         _add_issue(issues, path, f"{field_name}.{key}", "required field is missing.")
     for key in sorted(extra):
-        _add_issue(issues, path, f"{field_name}.{key}", "field is not in schema 1.3.")
+        _add_issue(
+            issues,
+            path,
+            f"{field_name}.{key}",
+            "field is not in the supported schema contract.",
+        )
     if "enabled" in value and not isinstance(value["enabled"], bool):
         _add_issue(issues, path, f"{field_name}.enabled", "expected a boolean.")
     if "ruleset" in value and not _is_nonempty_string(value["ruleset"]):
@@ -345,6 +363,195 @@ def _validate_collection_statuses(
     return statuses
 
 
+def _validate_incomplete_files(
+    value: object,
+    collection_statuses: dict[str, str] | None,
+    path: Path,
+    issues: list[ValidationIssue],
+) -> dict[str, tuple[str, ...]]:
+    if not isinstance(value, dict):
+        _add_issue(issues, path, "incomplete_files", "expected an object.")
+        return {}
+
+    incomplete_files: dict[str, tuple[str, ...]] = {}
+    for collection, paths in sorted(value.items()):
+        if not isinstance(collection, str) or collection not in COLLECTION_NAMES:
+            _add_issue(
+                issues,
+                path,
+                f"incomplete_files.{collection}",
+                "unknown collection name.",
+            )
+            continue
+        if (
+            collection_statuses is not None
+            and collection_statuses.get(collection) != "partial"
+        ):
+            _add_issue(
+                issues,
+                path,
+                f"incomplete_files.{collection}",
+                "incomplete files may only be listed for a partial collection.",
+            )
+        if not isinstance(paths, list) or not paths:
+            _add_issue(
+                issues,
+                path,
+                f"incomplete_files.{collection}",
+                "expected a non-empty array of paths.",
+            )
+            continue
+        if any(not _is_nonempty_string(item) for item in paths):
+            _add_issue(
+                issues,
+                path,
+                f"incomplete_files.{collection}",
+                "paths must be non-empty strings.",
+            )
+            continue
+        if len(set(paths)) != len(paths):
+            _add_issue(
+                issues,
+                path,
+                f"incomplete_files.{collection}",
+                "paths must be unique.",
+            )
+            continue
+        incomplete_files[collection] = tuple(paths)
+    return incomplete_files
+
+
+@cache
+def _companion_schema_validator(
+    role: str,
+    version: str,
+) -> Draft202012Validator:
+    schema_path = _SCHEMA_DIRECTORY / _COMPANION_SCHEMA_FILES[role]
+    try:
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise RippleGraphLoaderError(
+            f"Could not read the {role} companion schema at {schema_path}: {error}."
+        ) from error
+    if not isinstance(schema, dict):
+        raise RippleGraphLoaderError(
+            f"The {role} companion schema at {schema_path} must be an object."
+        )
+
+    properties = schema.get("properties")
+    version_schema = (
+        properties.get("schema_version") if isinstance(properties, dict) else None
+    )
+    if not isinstance(version_schema, dict):
+        raise RippleGraphLoaderError(
+            f"The {role} companion schema at {schema_path} has no schema_version rule."
+        )
+    version_schema["const"] = version
+
+    if version == "1.4" and role == "code":
+        definitions = schema.get("$defs")
+        file_schema = definitions.get("file") if isinstance(definitions, dict) else None
+        parser_schema = (
+            file_schema.get("properties", {}).get("parser")
+            if isinstance(file_schema, dict)
+            and isinstance(file_schema.get("properties"), dict)
+            else None
+        )
+        parser_rules = (
+            parser_schema.get("allOf") if isinstance(parser_schema, dict) else None
+        )
+        then_schema = (
+            parser_rules[0].get("then")
+            if isinstance(parser_rules, list)
+            and parser_rules
+            and isinstance(parser_rules[0], dict)
+            else None
+        )
+        then_properties = (
+            then_schema.get("properties") if isinstance(then_schema, dict) else None
+        )
+        name_schema = (
+            then_properties.get("name")
+            if isinstance(then_properties, dict)
+            else None
+        )
+        if not isinstance(name_schema, dict):
+            raise RippleGraphLoaderError(
+                f"The code companion schema at {schema_path} has no parser-name rule."
+            )
+        # Contract 1.4 supported only the Python parser; 1.5 generalized its name.
+        name_schema.clear()
+        name_schema["const"] = "tree-sitter-python"
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as error:
+        raise RippleGraphLoaderError(
+            f"The {role} companion schema at {schema_path} is invalid: {error.message}."
+        ) from error
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
+
+def _schema_error_field(error: ValidationError) -> str:
+    field = "$"
+    for part in error.absolute_path:
+        if isinstance(part, int):
+            field += f"[{part}]"
+        else:
+            field += f".{part}"
+    return field
+
+
+def _schema_error_message(error: ValidationError) -> str:
+    if error.validator == "required" and isinstance(error.instance, dict):
+        required = error.validator_value
+        if isinstance(required, list):
+            missing = sorted(set(required) - error.instance.keys())
+            if missing:
+                return f"required field {missing[0]!r} is missing."
+    if error.validator == "type":
+        return f"expected type {error.validator_value!r}."
+    if error.validator == "additionalProperties":
+        if isinstance(error.instance, dict) and error.validator_value is False:
+            declared = error.schema.get("properties", {})
+            if isinstance(declared, dict):
+                extras = sorted(error.instance.keys() - declared.keys())
+                if extras:
+                    return f"unexpected property {extras[0]!r}."
+            return "unexpected additional property."
+    if error.validator == "minLength":
+        return "expected a non-empty string."
+    if error.validator == "format":
+        return f"expected a valid {error.validator_value}."
+    if error.validator in {"const", "enum"}:
+        return "value does not match the schema constraint."
+    return f"fails the schema {error.validator!r} constraint."
+
+
+def _validate_companion_schema(
+    document: dict[str, object],
+    path: Path,
+    role: str,
+    version: str,
+    issues: list[ValidationIssue],
+) -> None:
+    validator = _companion_schema_validator(role, version)
+    errors = sorted(
+        validator.iter_errors(document),
+        key=lambda error: (
+            tuple(str(part) for part in error.absolute_path),
+            str(error.validator),
+        ),
+    )
+    for error in errors:
+        _add_issue(
+            issues,
+            path,
+            f"{role}.{_schema_error_field(error)}",
+            _schema_error_message(error),
+        )
+
+
 def _load_graph_metadata(
     document: dict[str, object],
     path: Path,
@@ -360,12 +567,18 @@ def _load_graph_metadata(
             unsupported_version=True,
         )
 
-    allowed_fields = (
-        _GRAPH_V13_FIELDS
-        if version == "1.3"
-        else _GRAPH_COMMON_FIELDS | _GRAPH_V12_OPTIONAL_FIELDS
-    )
-    required_fields = _GRAPH_V13_FIELDS if version == "1.3" else _GRAPH_COMMON_FIELDS
+    if version == "1.5":
+        allowed_fields = _GRAPH_V15_FIELDS
+        required_fields = _GRAPH_V15_FIELDS
+    elif version == "1.4":
+        allowed_fields = _GRAPH_V14_FIELDS
+        required_fields = _GRAPH_V14_FIELDS
+    elif version == "1.3":
+        allowed_fields = _GRAPH_V13_FIELDS
+        required_fields = _GRAPH_V13_FIELDS
+    else:
+        allowed_fields = _GRAPH_COMMON_FIELDS | _GRAPH_V12_OPTIONAL_FIELDS
+        required_fields = _GRAPH_COMMON_FIELDS
     for field_name in sorted(required_fields - document.keys()):
         _add_issue(issues, path, field_name, "required field is missing.")
     for field_name in sorted(document.keys() - allowed_fields):
@@ -443,7 +656,7 @@ def _load_graph_metadata(
                 "isolated worktree snapshots must use the recorded commit as their base.",
             )
 
-    if version == "1.3":
+    if version in {"1.3", "1.4", "1.5"}:
         repository_path = document.get("repository_path")
         if not _is_nonempty_string(repository_path):
             _add_issue(issues, path, "repository_path", "expected a non-empty string.")
@@ -469,6 +682,13 @@ def _load_graph_metadata(
     statuses = _validate_collection_statuses(
         document.get("collection_statuses"), path, issues
     )
+    incomplete_files = (
+        _validate_incomplete_files(
+            document.get("incomplete_files"), statuses, path, issues
+        )
+        if version in {"1.4", "1.5"} and "incomplete_files" in document
+        else {}
+    )
     return SnapshotMetadata(
         repository=repository,
         commit_hash=commit_hash,
@@ -477,6 +697,7 @@ def _load_graph_metadata(
         base_commit_hash=base_commit_hash,
         schema_version=version,
         collection_statuses=statuses,
+        incomplete_files=incomplete_files,
     )
 
 
@@ -781,6 +1002,47 @@ def _check_companion(
             "schema_version",
             "expected a supported schema version string.",
         )
+    elif version in {"1.4", "1.5"}:
+        _validate_companion_schema(document, path, role, version, issues)
+        if "generated_at" in document:
+            _validate_timestamp(document["generated_at"], path, "generated_at", issues)
+        companion_statuses = (
+            _validate_collection_statuses(
+                document["collection_statuses"], path, issues
+            )
+            if "collection_statuses" in document
+            else None
+        )
+        if (
+            expected.schema_version in {"1.4", "1.5"}
+            and companion_statuses is not None
+            and expected.collection_statuses is not None
+            and companion_statuses != expected.collection_statuses
+        ):
+            _add_issue(
+                issues,
+                path,
+                "collection_statuses",
+                "does not match graph snapshot collection statuses.",
+            )
+        if "incomplete_files" in document:
+            companion_incomplete_files = _validate_incomplete_files(
+                document["incomplete_files"],
+                companion_statuses,
+                path,
+                issues,
+            )
+            if (
+                expected.schema_version in {"1.4", "1.5"}
+                and "incomplete_files" in document
+                and companion_incomplete_files != expected.incomplete_files
+            ):
+                _add_issue(
+                    issues,
+                    path,
+                    "incomplete_files",
+                    "does not match graph snapshot incomplete files.",
+                )
     for field_name in _IDENTITY_FIELDS:
         if field_name not in document:
             continue
@@ -810,11 +1072,12 @@ def load_ripple_snapshot(
 ) -> LoadedRippleSnapshot:
     """Load one Ripple graph export as a CPU PyG ``HeteroData`` object.
 
-    Graph schema versions 1.2 and 1.3 are supported. Companion code/evidence
-    versions 1.1, 1.2 and 1.3 are recognized and checked for snapshot identity;
-    legacy files are validated against their versioned structure, not the 1.3
-    JSON schema. In non-strict mode malformed records are reported and skipped,
-    while unrecognized schema versions and unreadable graph files still fail.
+    Graph schema versions 1.2, 1.3, 1.4 and 1.5 are supported. Companion
+    versions 1.1, 1.2, 1.3, 1.4 and 1.5 are recognized.
+    Versions 1.4 and 1.5 validate their complete companion contracts, including
+    identity and nested structures; legacy companions retain their prior
+    compatibility checks. In non-strict mode malformed records are reported
+    and skipped, while unrecognized versions and unreadable graph files fail.
     """
     if not isinstance(strict, bool):
         raise TypeError("strict must be a boolean.")
@@ -849,6 +1112,7 @@ def load_ripple_snapshot(
         schema_version=metadata.schema_version,
         collection_statuses=metadata.collection_statuses,
         companion_schema_versions=companion_versions,
+        incomplete_files=metadata.incomplete_files,
     )
 
     nodes_value = graph_document.get("nodes")

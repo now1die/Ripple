@@ -7,6 +7,10 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
+
+from extraction.languages import adapter_for
+from ingestion.language_detector import LanguageDetection, detect_language
 
 
 _HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -18,6 +22,18 @@ class GitHistoryError(RuntimeError):
 
 class MergeCommitError(GitHistoryError):
     """The requested commit is a merge and is excluded from this prototype."""
+
+
+DetectionStatus = Literal[
+    "supported_source",
+    "ambiguous_language",
+    "unsupported_language",
+    "non_source",
+    "unknown",
+    "missing",
+    "detection_error",
+]
+BlobStatus = Literal["available", "unavailable", "missing"]
 
 
 @dataclass(frozen=True, order=True)
@@ -33,6 +49,22 @@ class LineRange:
 
 
 @dataclass(frozen=True)
+class ChangedFileSide:
+    """Language and Git-blob provenance for one side of a changed file."""
+
+    path: str | None
+    revision: str | None
+    language: str | None
+    detection_status: DetectionStatus
+    detection_category: str | None
+    format: str | None
+    detection_error: str | None
+    blob_status: BlobStatus
+    blob_oid: str | None
+    blob_error: str | None
+
+
+@dataclass(frozen=True)
 class ChangedFile:
     """File-level diff metadata and hunk ranges on both revisions."""
 
@@ -42,10 +74,26 @@ class ChangedFile:
     deletions: int | None
     parent_ranges: tuple[LineRange, ...]
     target_ranges: tuple[LineRange, ...]
+    parent_side: ChangedFileSide | None = None
+    target_side: ChangedFileSide | None = None
+    rename_from_path: str | None = None
+    rename_to_path: str | None = None
 
     @property
     def is_python(self) -> bool:
         return Path(self.path).suffix.casefold() in {".py", ".pyw"}
+
+    @property
+    def parent_path(self) -> str | None:
+        if self.parent_side is not None:
+            return self.parent_side.path
+        return None if self.change_type == "A" else self.path
+
+    @property
+    def target_path(self) -> str | None:
+        if self.target_side is not None:
+            return self.target_side.path
+        return None if self.change_type == "D" else self.path
 
 
 @dataclass(frozen=True)
@@ -124,6 +172,110 @@ def _parse_name_status(output: bytes) -> dict[str, str]:
     return result
 
 
+def _parse_rename_pairs(output: bytes) -> tuple[tuple[str, str], ...]:
+    fields = output.split(b"\0")
+    pairs: list[tuple[str, str]] = []
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        index += 1
+        if not status:
+            continue
+        if status[:1] == b"R":
+            if index + 1 >= len(fields) or not fields[index] or not fields[index + 1]:
+                raise GitHistoryError("Git returned malformed rename path data.")
+            pairs.append((_decode(fields[index]), _decode(fields[index + 1])))
+            index += 2
+        else:
+            if index >= len(fields) or not fields[index]:
+                raise GitHistoryError("Git returned malformed rename path data.")
+            index += 1
+    return tuple(pairs)
+
+
+def _classify_language(
+    path: str,
+) -> tuple[LanguageDetection | None, DetectionStatus, str | None]:
+    try:
+        detection = detect_language(path)
+        if detection.category == "ambiguous":
+            return detection, "ambiguous_language", None
+        if detection.language is not None:
+            if adapter_for(detection.language) is not None:
+                return detection, "supported_source", None
+            return detection, "unsupported_language", None
+        if detection.category in {
+            "data",
+            "markup",
+            "documentation",
+            "config",
+            "binary",
+        }:
+            return detection, "non_source", None
+        if detection.category == "unknown":
+            return detection, "unknown", None
+        return detection, "unsupported_language", None
+    except (OSError, TypeError, ValueError) as error:
+        return None, "detection_error", f"{type(error).__name__}: {error}"
+
+
+def _changed_file_side(
+    root: Path,
+    path: str | None,
+    revision: str | None,
+) -> ChangedFileSide:
+    if path is None:
+        return ChangedFileSide(
+            path=None,
+            revision=revision,
+            language=None,
+            detection_status="missing",
+            detection_category=None,
+            format=None,
+            detection_error=None,
+            blob_status="missing",
+            blob_oid=None,
+            blob_error=None,
+        )
+
+    detection, detection_status, detection_error = _classify_language(path)
+    blob_oid: str | None = None
+    blob_error: str | None = None
+    blob_status: BlobStatus = "unavailable"
+    if revision is not None:
+        try:
+            object_type = (
+                _git_bytes(root, "cat-file", "-t", f"{revision}:{path}")
+                .decode("ascii", errors="strict")
+                .strip()
+            )
+            if object_type != "blob":
+                raise GitHistoryError(
+                    f"Git object at {revision}:{path} is {object_type}, not a blob."
+                )
+            blob_oid = (
+                _git_bytes(root, "rev-parse", "--verify", f"{revision}:{path}")
+                .decode("ascii", errors="strict")
+                .strip()
+            )
+            blob_status = "available"
+        except (GitHistoryError, UnicodeError) as error:
+            blob_error = str(error)
+
+    return ChangedFileSide(
+        path=path,
+        revision=revision,
+        language=detection.language if detection is not None else None,
+        detection_status=detection_status,
+        detection_category=detection.category if detection is not None else None,
+        format=detection.format if detection is not None else None,
+        detection_error=detection_error,
+        blob_status=blob_status,
+        blob_oid=blob_oid,
+        blob_error=blob_error,
+    )
+
+
 def _line_range(start: int, count: int) -> LineRange:
     if count == 0:
         boundary = max(start, 0)
@@ -153,13 +305,16 @@ def _diff_arguments(
     parent_hash: str | None,
     commit_hash: str,
     mode: str,
+    *,
+    detect_renames: bool = False,
 ) -> tuple[str, ...]:
+    rename_option = "--find-renames" if detect_renames else "--no-renames"
     if parent_hash is None:
         return (
             "diff-tree",
             "--root",
             "--no-commit-id",
-            "--no-renames",
+            rename_option,
             "-r",
             mode,
             "-z",
@@ -169,11 +324,31 @@ def _diff_arguments(
         "diff",
         "--no-ext-diff",
         "--no-color",
-        "--no-renames",
+        rename_option,
         mode,
         "-z",
         parent_hash,
         commit_hash,
+    )
+
+
+def _rename_pairs(
+    root: Path,
+    parent_hash: str | None,
+    commit_hash: str,
+) -> tuple[tuple[str, str], ...]:
+    if parent_hash is None:
+        return ()
+    return _parse_rename_pairs(
+        _git_bytes(
+            root,
+            *_diff_arguments(
+                parent_hash,
+                commit_hash,
+                "--name-status",
+                detect_renames=True,
+            ),
+        )
     )
 
 
@@ -237,6 +412,12 @@ def extract_commit_diff(repository_path: str | Path, commit: str) -> CommitDiff:
             *_diff_arguments(parent_hash, commit_hash, "--numstat"),
         )
     )
+    rename_pairs = _rename_pairs(resolved_root, parent_hash, commit_hash)
+    rename_paths = {
+        path: (old_path, new_path)
+        for old_path, new_path in rename_pairs
+        for path in (old_path, new_path)
+    }
 
     files: list[ChangedFile] = []
     for path, change_type in sorted(name_status.items()):
@@ -247,6 +428,9 @@ def extract_commit_diff(repository_path: str | Path, commit: str) -> CommitDiff:
             commit_hash,
             path,
         )
+        parent_path = None if change_type == "A" else path
+        target_path = None if change_type == "D" else path
+        rename_from_path, rename_to_path = rename_paths.get(path, (None, None))
         files.append(
             ChangedFile(
                 path=path,
@@ -255,6 +439,14 @@ def extract_commit_diff(repository_path: str | Path, commit: str) -> CommitDiff:
                 deletions=deletions,
                 parent_ranges=parent_ranges,
                 target_ranges=target_ranges,
+                parent_side=_changed_file_side(
+                    resolved_root, parent_path, parent_hash
+                ),
+                target_side=_changed_file_side(
+                    resolved_root, target_path, commit_hash
+                ),
+                rename_from_path=rename_from_path,
+                rename_to_path=rename_to_path,
             )
         )
     return CommitDiff(

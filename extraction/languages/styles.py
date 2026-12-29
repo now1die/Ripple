@@ -4,6 +4,7 @@ These have no classes or calls in the usual sense, so only imports, mixins and
 functions are read. A small scanner finds them instead of Tree-sitter, whose SCSS
 grammar rejects common code such as ``@use 'x' as y`` and which has no grammar for
 indented Sass. It does not check syntax, so it never reports syntax errors.
+The parse outcome remains unsuccessful to signal that the scan is not complete.
 """
 
 from __future__ import annotations
@@ -222,7 +223,7 @@ class StyleAdapter:
         source = _Source(content, line_comments=language != "css")
         whole = source.range(0, len(content))
         builder = Builder(
-            ParseResult(None, whole, False, (), language, True), file_path, file_path
+            ParseResult(None, whole, False, (), language, False), file_path, file_path
         )
         blocks: list[tuple[int, int, Scope]] = []
         definitions = []
