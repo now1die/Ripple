@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ripple shared artifact metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "repository_id",
+    "repository_name",
+    "target_commit_hash",
+    "pre_commit_snapshot_id",
+    "dataset_version",
+    "contract_version",
+    "model_identifier",
+    "model_name",
+    "model_version",
+    "model_type",
+    "generated_at",
+    "configuration",
+    "artifact_type"
+  ],
+  "properties": {
+    "repository_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s]+$",
+      "description": "Stable repository identifier from the repository catalog."
+    },
+    "repository_name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+    },
+    "target_commit_hash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+      "description": "Full Git object ID of the commit being evaluated."
+    },
+    "pre_commit_snapshot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier of the repository state immediately before target_commit_hash."
+    },
+    "dataset_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "contract_version": {
+      "type": "string",
+      "enum": ["1.0"]
+    },
+    "model_identifier": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s@]+@[^\\s@]+$",
+      "description": "Canonical identifier formed as model_name@model_version."
+    },
+    "model_name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s@]+$"
+    },
+    "model_version": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s@]+$"
+    },
+    "model_type": {
+      "type": "string",
+      "enum": ["GNN", "Qwen"]
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "random_seed": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Omit when generation is not randomized or no seed applies."
+    },
+    "configuration": {
+      "type": "object",
+      "description": "JSON-compatible configuration for this artifact generation."
+    },
+    "artifact_type": {
+      "type": "string",
+      "enum": [
+        "metadata",
+        "predictions",
+        "embeddings",
+        "graph",
+        "dataset",
+        "model_checkpoint"
+      ]
+    }
+  }
+}

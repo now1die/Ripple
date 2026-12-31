@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ripple generated artifact manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "manifest_version",
+    "artifact_filename",
+    "artifact_type",
+    "file_format",
+    "contract_version",
+    "repository_id",
+    "repository_name",
+    "target_commit_hash",
+    "dataset_version"
+  ],
+  "properties": {
+    "manifest_version": {
+      "type": "string",
+      "enum": ["1.0"]
+    },
+    "artifact_filename": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\:]+$",
+      "not": {"enum": [".", ".."]},
+      "description": "Sibling filename without path separators, traversal, or drive syntax."
+    },
+    "metadata_filename": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\:]+\\.json$",
+      "not": {"enum": [".", ".."]},
+      "description": "Sibling JSON sidecar associated with a Safetensors artifact."
+    },
+    "artifact_type": {
+      "type": "string",
+      "enum": [
+        "metadata",
+        "predictions",
+        "embeddings",
+        "graph",
+        "dataset",
+        "model_checkpoint"
+      ]
+    },
+    "file_format": {
+      "type": "string",
+      "enum": ["json", "safetensors"]
+    },
+    "contract_version": {
+      "type": "string",
+      "enum": ["1.0"]
+    },
+    "repository_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s]+$"
+    },
+    "repository_name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+    },
+    "target_commit_hash": {
+      "type": "string",
+      "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+    },
+    "model_identifier": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s@]+@[^\\s@]+$",
+      "description": "Canonical identifier formed as model_name@model_version."
+    },
+    "dataset_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checksum_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "tensor_metadata": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/tensor"
+      }
+    },
+    "safetensors_metadata": {
+      "type": "object",
+      "required": [
+        "repository_id",
+        "target_commit_hash",
+        "model_identifier",
+        "dataset_version",
+        "contract_version",
+        "artifact_type"
+      ],
+      "properties": {
+        "repository_id": {"type": "string", "minLength": 1, "pattern": "^[^\\s]+$"},
+        "target_commit_hash": {
+          "type": "string",
+          "pattern": "^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
+        },
+        "model_identifier": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^\\s@]+@[^\\s@]+$"
+        },
+        "dataset_version": {"type": "string", "minLength": 1},
+        "contract_version": {"type": "string", "enum": ["1.0"]},
+        "artifact_type": {
+          "type": "string",
+          "enum": [
+            "metadata",
+            "predictions",
+            "embeddings",
+            "graph",
+            "dataset",
+            "model_checkpoint"
+          ]
+        }
+      },
+      "additionalProperties": {"type": "string", "minLength": 1}
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"file_format": {"const": "safetensors"}},
+        "required": ["file_format"]
+      },
+      "then": {
+        "required": [
+          "metadata_filename",
+          "model_identifier",
+          "tensor_metadata",
+          "safetensors_metadata"
+        ],
+        "properties": {
+          "tensor_metadata": {"minItems": 1}
+        }
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {"required": ["metadata_filename"]},
+            {"required": ["tensor_metadata"]},
+            {"required": ["safetensors_metadata"]}
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "artifact_type": {
+            "enum": ["predictions", "embeddings", "model_checkpoint"]
+          }
+        },
+        "required": ["artifact_type"]
+      },
+      "then": {"required": ["model_identifier"]}
+    },
+    {
+      "if": {
+        "properties": {"artifact_type": {"const": "embeddings"}},
+        "required": ["artifact_type"]
+      },
+      "then": {
+        "properties": {
+          "tensor_metadata": {
+            "items": {
+              "required": ["associated_identifiers"]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "tensor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "shape", "dtype"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "shape": {
+          "type": "array",
+          "items": {"type": "integer", "minimum": 0}
+        },
+        "dtype": {
+          "type": "string",
+          "enum": [
+            "BOOL",
+            "U8",
+            "I8",
+            "F8_E5M2",
+            "F8_E4M3",
+            "I16",
+            "U16",
+            "F16",
+            "BF16",
+            "I32",
+            "U32",
+            "F32",
+            "F64",
+            "I64",
+            "U64"
+          ]
+        },
+        "associated_identifiers": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "axis", "identifiers"],
+          "properties": {
+            "kind": {"type": "string", "enum": ["function_uid", "token_id"]},
+            "axis": {"type": "integer", "minimum": 0},
+            "identifiers": {
+              "type": "array",
+              "items": {
+                 "oneOf": [
+                   {
+                     "type": "string",
+                     "minLength": 1,
+                     "pattern": "^[^\\s](?:.*[^\\s])?$"
+                   },
+                   {"type": "integer", "minimum": 0}
+                 ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

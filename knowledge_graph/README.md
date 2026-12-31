@@ -3,6 +3,9 @@
 Turns the output of `ingestion.pipeline.analyze_repository` into a versioned
 graph, and stores it as JSON or in Neo4j.
 
+The shared Phase 2 metadata, prediction, and artifact contracts are documented
+in [docs/shared-data-contracts.md](../docs/shared-data-contracts.md).
+
 ```sh
 pip install -r requirements.txt -r knowledge_graph/requirements.txt
 
