@@ -16,6 +16,7 @@ Category = Literal[
     "documentation",
     "config",
     "binary",
+    "placeholder",
     "unknown",
     "ambiguous",
 ]
@@ -140,15 +141,22 @@ def _path_parts(file_path: str | Path) -> tuple[str, str]:
     return parsed_path.name.casefold(), parsed_path.suffix.casefold()
 
 
-def detect_language(file_path: str | Path) -> LanguageDetection:
-    """Detect a file's language or format from its final extension.
+def detect_language(
+    file_path: str | Path,
+    *,
+    content: bytes | None = None,
+) -> LanguageDetection:
+    """Detect a file's language or format from its path and optional content.
 
     Non-source files have ``language=None`` and identify their format in
     ``format``. Unknown extensions have ``category="unknown"``. The ``.h``
     extension is reported as ambiguous because it is commonly used by both C
-    and C++ headers.
+    and C++ headers. An empty ``.gitkeep`` is recognized as a placeholder only
+    when its verified content is provided.
     """
     file_name, extension = _path_parts(file_path)
+    if file_name == ".gitkeep" and content == b"":
+        return LanguageDetection(None, "placeholder", "gitkeep")
     detection = _SPECIAL_FILENAMES.get(file_name)
     if detection is not None:
         return detection

@@ -268,8 +268,728 @@ def test_multiple_functions_and_changes_outside_functions(
     untouched = _label_for(result, "function:sample.untouched")
     assert untouched.label == "negative"
     assert untouched.change_category == "unchanged"
+    assert not any(
+        "contextual" in evidence for evidence in untouched.evidence
+    )
     assert result.unattributed_changes
     assert result.unattributed_changes[0].file_path == "sample.py"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "function_source", "binding"),
+    [
+        (
+            "LIMIT = 10\n",
+            "LIMIT = 20\n",
+            "def limit():\n    return LIMIT\n",
+            "LIMIT",
+        ),
+        (
+            'REGISTRY = {"mode": "safe"}\n',
+            'REGISTRY = {"mode": "strict"}\n',
+            'def mode():\n    return REGISTRY["mode"]\n',
+            "REGISTRY",
+        ),
+    ],
+    ids=("changed-global-constant", "changed-registry"),
+)
+def test_changed_module_binding_makes_dependent_function_unknown(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    function_source: str,
+    binding: str,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "sample.py", before + "\n" + function_source)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", after + "\n" + function_source)
+    commit = _commit(repository, "change module binding")
+
+    result = generate_function_labels(str(repository), commit)
+    label = result.labels[0]
+
+    assert label.label == "unknown"
+    assert label.change_category == "contextual_uncertainty"
+    assert any(binding in evidence for evidence in label.evidence)
+    assert label.parent_provenance is not None
+    assert label.target_provenance is not None
+
+
+def test_changed_module_function_makes_direct_caller_positive_with_provenance(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def caller():\n    return helper()\n\n"
+        "def unrelated():\n    return 3\n"
+    )
+    after = before.replace("return 1", "return 2")
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", after)
+    commit = _commit(repository, "change helper")
+
+    result = generate_function_labels(str(repository), commit)
+    helper = _label_for(result, "function:sample.helper")
+    caller = _label_for(result, "function:sample.caller")
+    unrelated = _label_for(result, "function:sample.unrelated")
+
+    assert helper.label == "positive"
+    assert caller.label == "positive"
+    assert caller.change_category == "dependent_function_modified"
+    assert unrelated.label == "negative"
+    assert unrelated.change_category == "unchanged"
+    assert len(caller.dependency_evidence) == 2
+    assert all(
+        dependency.dependency_name == "helper"
+        and dependency.dependency_kind == "direct_call"
+        and dependency.disposition == "affected"
+        and dependency.reason
+        and dependency.dependent_function_provenance.qualified_name
+        == "sample.caller"
+        for dependency in caller.dependency_evidence
+    )
+    assert {
+        dependency.source_revision for dependency in caller.dependency_evidence
+    } == {result.commit.parent_hash, commit}
+    assert {
+        provenance.qualified_name
+        for dependency in caller.dependency_evidence
+        for provenance in dependency.changed_function_provenance
+    } == {"sample.helper"}
+    assert {
+        provenance.revision_hash
+        for dependency in caller.dependency_evidence
+        for provenance in dependency.changed_function_provenance
+    } == {result.commit.parent_hash, commit}
+
+
+def test_changed_function_marks_all_direct_callers_affected(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def first():\n    return helper()\n\n"
+        "def second():\n    return helper()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper")
+
+    result = generate_function_labels(str(repository), commit)
+
+    for name in ("first", "second"):
+        label = _label_for(result, f"function:sample.{name}")
+        assert label.label == "positive"
+        assert label.dependency_evidence
+        assert label.dependency_evidence[0].dependent_function_provenance.qualified_name == (
+            f"sample.{name}"
+        )
+
+
+@pytest.mark.parametrize(
+    "caller",
+    (
+        "def caller():\n    helper = lambda: 3\n    return helper()\n",
+        "def caller(helper):\n    return helper()\n",
+    ),
+    ids=("local-shadow", "parameter-shadow"),
+)
+def test_shadowed_changed_function_name_does_not_taint_caller(
+    tmp_path: Path,
+    caller: str,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = "def helper():\n    return 1\n\n" + caller
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change shadowed helper")
+
+    result = generate_function_labels(str(repository), commit)
+    label = _label_for(result, "function:sample.caller")
+
+    assert label.label == "negative"
+    assert label.change_category == "unchanged"
+    assert not label.dependency_evidence
+
+
+def test_nested_function_calling_changed_helper_is_affected(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def outer():\n"
+        "    def caller():\n"
+        "        return helper()\n"
+        "    return caller()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper")
+
+    result = generate_function_labels(str(repository), commit)
+    nested = _label_for(result, "function:sample.outer.caller")
+
+    assert nested.label == "positive"
+    assert nested.dependency_evidence[0].dependency_kind == "direct_call"
+    assert commit in {
+        evidence.source_revision for evidence in nested.dependency_evidence
+    }
+
+
+def test_unrelated_nested_scope_does_not_taint_outer_function(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def outer():\n"
+        "    def unused():\n"
+        "        return helper()\n"
+        "    return 3\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper")
+
+    result = generate_function_labels(str(repository), commit)
+    outer = _label_for(result, "function:sample.outer")
+
+    assert outer.label == "negative"
+    assert outer.change_category == "unchanged"
+    assert not outer.dependency_evidence
+
+
+def test_ambiguous_changed_function_reference_remains_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def helper():\n    return 2\n\n"
+        "def caller():\n    return helper()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 2", "return 3"))
+    commit = _commit(repository, "change duplicate helper")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    assert caller.label == "unknown"
+    assert caller.change_category == "contextual_uncertainty"
+    assert caller.dependency_evidence
+    assert caller.dependency_evidence[0].disposition == "uncertain"
+    assert "ambiguous" in caller.dependency_evidence[0].reason.lower()
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "message"),
+    (
+        (
+            "def helper():\n    return 1\n\n"
+            "def caller():\n    return helper()\n",
+            "def caller():\n    return helper()\n",
+            "remove helper",
+        ),
+        (
+            "def caller():\n    return helper()\n",
+            "def helper():\n    return 1\n\n"
+            "def caller():\n    return helper()\n",
+            "add helper",
+        ),
+    ),
+    ids=("removed-function", "added-function"),
+)
+def test_added_or_removed_module_function_affects_direct_caller(
+    tmp_path: Path,
+    before: str,
+    after: str,
+    message: str,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", after)
+    commit = _commit(repository, message)
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    assert caller.label == "positive"
+    assert caller.change_category == "dependent_function_modified"
+    assert caller.dependency_evidence
+    assert commit in {
+        evidence.source_revision for evidence in caller.dependency_evidence
+    }
+
+
+def test_async_function_dependency_is_detected(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "async def helper():\n    return 1\n\n"
+        "async def caller():\n    return await helper()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change async helper")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    assert caller.label == "positive"
+    assert caller.dependency_evidence[0].dependency_kind == "direct_call"
+
+
+def test_module_function_reference_without_call_is_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def caller():\n    return helper\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    assert caller.label == "unknown"
+    assert caller.change_category == "contextual_uncertainty"
+    assert caller.dependency_evidence[0].dependency_kind == "reference"
+    assert caller.dependency_evidence[0].disposition == "uncertain"
+
+
+def test_module_alias_to_changed_function_is_tracked(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "helper_alias = helper\n\n"
+        "def caller():\n    return helper_alias()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change aliased helper")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    assert caller.label == "positive"
+    assert caller.dependency_evidence[0].dependency_name == "helper_alias"
+    assert caller.dependency_evidence[0].dependency_kind == "direct_call"
+
+
+def _assert_dependency_provenance(
+    label,
+    *,
+    expected_label: str,
+    expected_disposition: str,
+    dependent_name: str,
+    changed_path: str | tuple[str, ...],
+) -> None:
+    changed_paths = (
+        (changed_path,) if isinstance(changed_path, str) else changed_path
+    )
+    assert label.label == expected_label
+    assert label.change_category == (
+        "dependent_function_modified"
+        if expected_label == "positive"
+        else "contextual_uncertainty"
+    )
+    assert label.dependency_evidence
+    assert all(
+        evidence.disposition == expected_disposition
+        and evidence.dependent_function_provenance.qualified_name.endswith(
+            dependent_name
+        )
+        and evidence.dependent_function_provenance.revision_hash
+        == evidence.source_revision
+        and evidence.source_revision in {label.parent_hash, label.commit_hash}
+        and evidence.changed_function_provenance
+        and all(
+            provenance.file_path in changed_paths
+            and provenance.revision_hash
+            in {label.parent_hash, label.commit_hash}
+            for provenance in evidence.changed_function_provenance
+        )
+        and evidence.reason
+        for evidence in label.dependency_evidence
+    )
+
+
+@pytest.mark.parametrize(
+    ("imports", "calls"),
+    (
+        (
+            "from helpers import helper as imported_helper\n",
+            "imported_helper()",
+        ),
+        (
+            "import helpers as helper_module\n",
+            "helper_module.helper()",
+        ),
+    ),
+    ids=("from-import-alias", "module-import-alias"),
+)
+def test_changed_cross_module_helper_affects_each_direct_caller(
+    tmp_path: Path,
+    imports: str,
+    calls: str,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "helpers.py", "def helper():\n    return 1\n")
+    caller = (
+        imports
+        + "VERSION = 1\n\n"
+        + "def first():\n    return "
+        + calls
+        + "\n\n"
+        + "def second():\n    return "
+        + calls
+        + "\n\n"
+        + "def unrelated():\n    return 99\n"
+    )
+    _write(repository, "caller.py", caller)
+    _commit(repository, "parent")
+    _write(repository, "helpers.py", "def helper():\n    return 2\n")
+    _write(repository, "caller.py", caller.replace("VERSION = 1", "VERSION = 2"))
+    commit = _commit(repository, "change imported helper")
+
+    result = generate_function_labels(str(repository), commit)
+
+    for name in ("first", "second"):
+        label = _label_for(result, f"function:caller.{name}")
+        _assert_dependency_provenance(
+            label,
+            expected_label="positive",
+            expected_disposition="affected",
+            dependent_name=f"caller.{name}",
+            changed_path="helpers.py",
+        )
+        assert all(
+            evidence.dependency_kind == "direct_call"
+            for evidence in label.dependency_evidence
+        )
+    unrelated = _label_for(result, "function:caller.unrelated")
+    assert unrelated.label == "negative"
+    assert not unrelated.dependency_evidence
+
+
+def test_same_named_function_in_another_module_is_not_a_dependency(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "helpers.py", "def helper():\n    return 1\n")
+    _write(repository, "other.py", "def helper():\n    return 10\n")
+    source = (
+        "from helpers import helper\n"
+        "VERSION = 1\n\n"
+        "def caller():\n    return helper()\n"
+    )
+    _write(repository, "caller.py", source)
+    _commit(repository, "parent")
+    _write(repository, "other.py", "def helper():\n    return 11\n")
+    _write(repository, "caller.py", source.replace("VERSION = 1", "VERSION = 2"))
+    commit = _commit(repository, "change unrelated same-name function")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:caller.caller")
+
+    assert caller.label == "negative"
+    assert caller.change_category == "unchanged"
+    assert not caller.dependency_evidence
+
+
+def test_ambiguous_cross_module_import_remains_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "left/helpers.py", "def helper():\n    return 1\n")
+    _write(repository, "right/helpers.py", "def helper():\n    return 10\n")
+    source = (
+        "from helpers import helper\n"
+        "VERSION = 1\n\n"
+        "def caller():\n    return helper()\n"
+    )
+    _write(repository, "caller.py", source)
+    _commit(repository, "parent")
+    _write(repository, "left/helpers.py", "def helper():\n    return 2\n")
+    _write(repository, "right/helpers.py", "def helper():\n    return 11\n")
+    _write(repository, "caller.py", source.replace("VERSION = 1", "VERSION = 2"))
+    commit = _commit(repository, "change ambiguous imported helpers")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:caller.caller")
+
+    _assert_dependency_provenance(
+        caller,
+        expected_label="unknown",
+        expected_disposition="uncertain",
+        dependent_name="caller.caller",
+        changed_path=("left/helpers.py", "right/helpers.py"),
+    )
+
+
+def test_shadowed_cross_module_import_does_not_taint_caller(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "helpers.py", "def helper():\n    return 1\n")
+    source = (
+        "from helpers import helper\n"
+        "VERSION = 1\n\n"
+        "def caller(helper):\n    return helper()\n"
+    )
+    _write(repository, "caller.py", source)
+    _commit(repository, "parent")
+    _write(repository, "helpers.py", "def helper():\n    return 2\n")
+    _write(repository, "caller.py", source.replace("VERSION = 1", "VERSION = 2"))
+    commit = _commit(repository, "change shadowed imported helper")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:caller.caller")
+
+    assert caller.label == "negative"
+    assert not caller.dependency_evidence
+
+
+def test_invoked_nested_dependency_propagates_to_outer_function(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def outer():\n"
+        "    def middle():\n"
+        "        def nested():\n"
+        "            return helper()\n"
+        "        return nested()\n"
+        "    return middle()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change nested dependency")
+
+    result = generate_function_labels(str(repository), commit)
+    outer = _label_for(result, "function:sample.outer")
+
+    _assert_dependency_provenance(
+        outer,
+        expected_label="positive",
+        expected_disposition="affected",
+        dependent_name="sample.outer",
+        changed_path="sample.py",
+    )
+    assert any(
+        "nested" in evidence.reason for evidence in outer.dependency_evidence
+    )
+
+
+def test_invoked_nested_function_propagates_cross_module_dependency(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "helpers.py", "def helper():\n    return 1\n")
+    caller = (
+        "from helpers import helper as imported_helper\n"
+        "VERSION = 1\n\n"
+        "def outer():\n"
+        "    def nested():\n"
+        "        return imported_helper()\n"
+        "    return nested()\n"
+    )
+    _write(repository, "caller.py", caller)
+    _commit(repository, "parent")
+    _write(repository, "helpers.py", "def helper():\n    return 2\n")
+    _write(repository, "caller.py", caller.replace("VERSION = 1", "VERSION = 2"))
+    commit = _commit(repository, "change imported nested helper")
+
+    result = generate_function_labels(str(repository), commit)
+    outer = _label_for(result, "function:caller.outer")
+
+    _assert_dependency_provenance(
+        outer,
+        expected_label="positive",
+        expected_disposition="affected",
+        dependent_name="caller.outer",
+        changed_path="helpers.py",
+    )
+    assert any(
+        evidence.dependency_name == "imported_helper"
+        for evidence in outer.dependency_evidence
+    )
+
+
+def test_ambiguous_nested_invocation_makes_dependent_outer_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def outer():\n"
+        "    def nested():\n"
+        "        return helper()\n"
+        "    nested = fallback\n"
+        "    return nested()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper with ambiguous nested call")
+
+    result = generate_function_labels(str(repository), commit)
+    outer = _label_for(result, "function:sample.outer")
+
+    _assert_dependency_provenance(
+        outer,
+        expected_label="unknown",
+        expected_disposition="uncertain",
+        dependent_name="sample.outer",
+        changed_path="sample.py",
+    )
+
+
+@pytest.mark.parametrize(
+    ("alias_assignments", "expected_label", "expected_disposition"),
+    (
+        ("helper_alias = helper\n", "positive", "affected"),
+        (
+            "helper_alias = helper\nhelper_alias = helper\n",
+            "unknown",
+            "uncertain",
+        ),
+        (
+            "helper_alias = helper\nhelper_alias = other\n",
+            "unknown",
+            "uncertain",
+        ),
+        (
+            "helper_alias = helper\nhelper_alias = dynamic_lookup()\n",
+            "unknown",
+            "uncertain",
+        ),
+    ),
+    ids=("unique", "repeated", "conflicting", "reassigned-dynamic"),
+)
+def test_repeated_or_reassigned_module_aliases_are_conservative(
+    tmp_path: Path,
+    alias_assignments: str,
+    expected_label: str,
+    expected_disposition: str,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    before = (
+        "def helper():\n    return 1\n\n"
+        "def other():\n    return 3\n\n"
+        + alias_assignments
+        + "\ndef caller():\n    return helper_alias()\n"
+    )
+    _write(repository, "sample.py", before)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", before.replace("return 1", "return 2"))
+    commit = _commit(repository, "change helper behind module alias")
+
+    result = generate_function_labels(str(repository), commit)
+    caller = _label_for(result, "function:sample.caller")
+
+    _assert_dependency_provenance(
+        caller,
+        expected_label=expected_label,
+        expected_disposition=expected_disposition,
+        dependent_name="sample.caller",
+        changed_path="sample.py",
+    )
+    assert caller.dependency_evidence[0].dependency_name == "helper_alias"
+
+
+def test_changed_import_binding_makes_dependent_function_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    source = "from math import pi\n\ndef circumference(radius):\n    return 2 * pi * radius\n"
+    _write(repository, "sample.py", source)
+    _commit(repository, "parent")
+    _write(
+        repository,
+        "sample.py",
+        "from math import tau as pi\n\ndef circumference(radius):\n"
+        "    return 2 * pi * radius\n",
+    )
+    commit = _commit(repository, "change imported binding")
+
+    result = generate_function_labels(str(repository), commit)
+    label = _label_for(result, "function:sample.circumference")
+
+    assert label.label == "unknown"
+    assert label.change_category == "contextual_uncertainty"
+    assert any("pi" in evidence for evidence in label.evidence)
+
+
+def test_unchanged_annotation_does_not_make_unrelated_function_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    function = "def stable():\n    return 1\n"
+    _write(
+        repository,
+        "sample.py",
+        'REGISTRY: dict[str, tuple[str, str]] = {"mode": ("safe", "old")}\n\n'
+        + function,
+    )
+    _commit(repository, "parent")
+    _write(
+        repository,
+        "sample.py",
+        'REGISTRY: dict[str, tuple[str, str]] = {"mode": ("strict", "new")}\n\n'
+        + function,
+    )
+    commit = _commit(repository, "change annotated module binding")
+
+    result = generate_function_labels(str(repository), commit)
+    label = _label_for(result, "function:sample.stable")
+
+    assert label.label == "negative"
+    assert label.change_category == "unchanged"
+
+
+def test_incomplete_module_dependency_analysis_makes_negative_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    function = "def current_limit():\n    return LIMIT\n"
+    _write(repository, "sample.py", 'LIMIT = 10\nconfigure("old")\n\n' + function)
+    _commit(repository, "parent")
+    _write(repository, "sample.py", 'LIMIT = 20\nconfigure("new")\n\n' + function)
+    commit = _commit(repository, "change dynamic module statement")
+
+    result = generate_function_labels(str(repository), commit)
+    label = _label_for(result, "function:sample.current_limit")
+
+    assert label.label == "unknown"
+    assert label.change_category == "contextual_uncertainty"
+    assert any(
+        "dependency analysis is incomplete" in evidence.lower()
+        for evidence in label.evidence
+    )
 
 
 def test_syntax_error_makes_source_dependent_labels_unknown(
@@ -308,6 +1028,89 @@ def test_ambiguous_matching_produces_unknown_labels(tmp_path: Path) -> None:
     assert all(label.label == "unknown" for label in ambiguous)
     assert all(label.match_status == "ambiguous" for label in ambiguous)
     assert all(label.match_score is not None for label in ambiguous)
+
+
+def test_partial_cfamily_member_extraction_keeps_labels_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(
+        repository,
+        "extraction/languages/cfamily.py",
+        (
+            "class _CLinker:\n"
+            "    def member(\n"
+            "        self,\n"
+            "        classes: Iterable[Symbol],\n"
+            "        name: str,\n"
+            "        *,\n"
+            "        inherited_only: bool = False,\n"
+            "        seen: frozenset[str] = frozenset(),\n"
+            "    ) -> Found:\n"
+            "        classes = [item for item in classes if isinstance(item, CodeEntity)]\n"
+            "        if not inherited_only and classes:\n"
+            "            homes = {self.file_of[item.id].path for item in classes}\n"
+            "            own = tuple(\n"
+            "                child\n"
+            "                for full in dict.fromkeys(full_name(item) for item in classes)\n"
+            "                for child in self.by_full_name.get(f\"{full}.{name}\", ())\n"
+            "                if not homes.isdisjoint(self.reached(self.file_of[child.id].path))\n"
+            "            )\n"
+            "            if own:\n"
+            "                return own\n"
+            "            inherited_only = True\n"
+            "        return super().member(classes, name, inherited_only=inherited_only, seen=seen)\n"
+        ),
+    )
+    _commit(repository, "parent")
+    _write(
+        repository,
+        "extraction/languages/cfamily.py",
+        (
+            "class _CLinker:\n"
+            "    def own_members(\n"
+            "        self, classes: tuple[CodeEntity, ...], name: str\n"
+            "    ) -> tuple[Symbol, ...]:\n"
+            "        homes = {self.file_of[item.id].path for item in classes}\n"
+            "        return tuple(\n"
+            "            child\n"
+            "            for full in dict.fromkeys(full_name(item) for item in classes)\n"
+            "            for child in self.by_full_name.get(f\"{full}.{name}\", ())\n"
+            "            if not homes.isdisjoint(self.reached(self.file_of[child.id].path))\n"
+            "        )\n"
+        ),
+    )
+    commit = _commit(repository, "extract own-member helper")
+
+    result = generate_function_labels(str(repository), commit)
+
+    assert result.fully_observed
+    assert len(result.labels) == 2
+    old_label = next(
+        label
+        for label in result.labels
+        if label.parent_function_identity
+        and label.parent_function_identity.endswith("._CLinker.member")
+    )
+    new_label = next(
+        label
+        for label in result.labels
+        if label.target_function_identity
+        and label.target_function_identity.endswith("._CLinker.own_members")
+    )
+    assert old_label.label == new_label.label == "unknown"
+    assert old_label.match_status == new_label.match_status == "ambiguous"
+    assert old_label.change_category == new_label.change_category == "ambiguous_match"
+    assert old_label.parent_provenance is not None
+    assert new_label.target_provenance is not None
+    assert old_label.parent_provenance.qualified_name.endswith("._CLinker.member")
+    assert new_label.target_provenance.qualified_name.endswith("._CLinker.own_members")
+    assert any(
+        candidate.match_status == "ambiguous"
+        and candidate.function_provenance is not None
+        for label in (old_label, new_label)
+        for candidate in label.match_candidates
+    )
 
 
 def test_substantial_rename_with_competing_candidates_is_unknown(

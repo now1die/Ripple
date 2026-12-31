@@ -62,6 +62,7 @@ class ChangedFileSide:
     blob_status: BlobStatus
     blob_oid: str | None
     blob_error: str | None
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -195,9 +196,15 @@ def _parse_rename_pairs(output: bytes) -> tuple[tuple[str, str], ...]:
 
 def _classify_language(
     path: str,
+    *,
+    content: bytes | None = None,
 ) -> tuple[LanguageDetection | None, DetectionStatus, str | None]:
     try:
-        detection = detect_language(path)
+        detection = (
+            detect_language(path)
+            if content is None
+            else detect_language(path, content=content)
+        )
         if detection.category == "ambiguous":
             return detection, "ambiguous_language", None
         if detection.language is not None:
@@ -210,6 +217,7 @@ def _classify_language(
             "documentation",
             "config",
             "binary",
+            "placeholder",
         }:
             return detection, "non_source", None
         if detection.category == "unknown":
@@ -217,6 +225,48 @@ def _classify_language(
         return detection, "unsupported_language", None
     except (OSError, TypeError, ValueError) as error:
         return None, "detection_error", f"{type(error).__name__}: {error}"
+
+
+def _tree_entry(
+    root: Path,
+    revision: str,
+    path: str,
+) -> tuple[str, str, str]:
+    output = _git_bytes(
+        root,
+        "ls-tree",
+        "-z",
+        "--full-tree",
+        revision,
+        "--",
+        f":(literal){path}",
+    )
+    records = [record for record in output.split(b"\0") if record]
+    if len(records) != 1:
+        raise GitHistoryError(
+            f"Git returned {len(records)} tree entries for {revision}:{path}."
+        )
+    metadata, separator, raw_path = records[0].partition(b"\t")
+    fields = metadata.split()
+    if not separator or len(fields) != 3:
+        raise GitHistoryError(
+            f"Git returned malformed tree metadata for {revision}:{path}."
+        )
+    mode, object_type, object_id = fields
+    if os.fsdecode(raw_path).replace("\\", "/") != path.replace("\\", "/"):
+        raise GitHistoryError(
+            f"Git returned a different tree path for {revision}:{path}."
+        )
+    try:
+        return (
+            mode.decode("ascii"),
+            object_type.decode("ascii"),
+            object_id.decode("ascii"),
+        )
+    except UnicodeDecodeError as error:
+        raise GitHistoryError(
+            f"Git returned invalid tree metadata for {revision}:{path}."
+        ) from error
 
 
 def _changed_file_side(
@@ -236,28 +286,50 @@ def _changed_file_side(
             blob_status="missing",
             blob_oid=None,
             blob_error=None,
+            mode=None,
         )
 
     detection, detection_status, detection_error = _classify_language(path)
+    mode: str | None = None
     blob_oid: str | None = None
     blob_error: str | None = None
     blob_status: BlobStatus = "unavailable"
     if revision is not None:
         try:
-            object_type = (
-                _git_bytes(root, "cat-file", "-t", f"{revision}:{path}")
+            mode, object_type, blob_oid = _tree_entry(root, revision, path)
+            if mode == "120000":
+                raise GitHistoryError(
+                    f"Git symbolic link at {revision}:{path} is unsupported."
+                )
+            if mode == "160000" or object_type == "commit":
+                raise GitHistoryError(
+                    f"Git submodule at {revision}:{path} is unsupported."
+                )
+            if mode not in {"100644", "100755"}:
+                raise GitHistoryError(
+                    f"Git file mode {mode} at {revision}:{path} is unsupported."
+                )
+            actual_object_type = (
+                _git_bytes(root, "cat-file", "-t", blob_oid)
                 .decode("ascii", errors="strict")
                 .strip()
             )
+            if actual_object_type != object_type:
+                raise GitHistoryError(
+                    f"Git tree entry {revision}:{path} says {object_type}, but "
+                    f"object {blob_oid} is {actual_object_type}."
+                )
             if object_type != "blob":
                 raise GitHistoryError(
                     f"Git object at {revision}:{path} is {object_type}, not a blob."
                 )
-            blob_oid = (
-                _git_bytes(root, "rev-parse", "--verify", f"{revision}:{path}")
-                .decode("ascii", errors="strict")
-                .strip()
-            )
+            if path.replace("\\", "/").rsplit("/", 1)[-1].casefold() == ".gitkeep":
+                verified_content = _git_bytes(root, "cat-file", "blob", blob_oid)
+                (
+                    detection,
+                    detection_status,
+                    detection_error,
+                ) = _classify_language(path, content=verified_content)
             blob_status = "available"
         except (GitHistoryError, UnicodeError) as error:
             blob_error = str(error)
@@ -273,6 +345,7 @@ def _changed_file_side(
         blob_status=blob_status,
         blob_oid=blob_oid,
         blob_error=blob_error,
+        mode=mode,
     )
 
 

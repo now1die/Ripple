@@ -411,12 +411,19 @@ def _analyze_snapshot(
     snapshot_provenance: dict[str, object] | None = None,
     snapshot_verification: CommitSnapshotMetadata | None = None,
 ) -> RepositoryAnalysisResult:
+    verified_content = (
+        snapshot.files if snapshot_verification is not None else {}
+    )
     headers = detect_header_languages(snapshot.files)
     analyzed_files = tuple(
         _analyze_file(
             file_path,
             content,
-            headers.get(file_path) or detect_language(file_path),
+            headers.get(file_path)
+            or detect_language(
+                file_path,
+                content=verified_content.get(file_path),
+            ),
         )
         for file_path, content in snapshot.files.items()
     )

@@ -153,10 +153,14 @@ def test_marks_unsupported_source_coverage_in_committed_graph(
     )
     detect = ingestion_pipeline.detect_language
 
-    def detect_future_language(path: str | Path) -> LanguageDetection:
+    def detect_future_language(
+        path: str | Path,
+        *,
+        content: bytes | None = None,
+    ) -> LanguageDetection:
         if str(path).endswith(".lang"):
             return LanguageDetection("future-language", "source", "future")
-        return detect(path)
+        return detect(path, content=content)
 
     monkeypatch.setattr(
         ingestion_pipeline,
@@ -235,6 +239,69 @@ def test_ambiguous_and_unknown_files_are_incomplete_but_known_non_source_is_not(
     assert "asset.png" not in result.incomplete_files
 
 
+def test_empty_gitkeep_is_not_incomplete_source_coverage(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    commit_hash = _create_repository(
+        repository,
+        {
+            "app.py": b"def app():\n    return 1\n",
+            "output/.gitkeep": b"",
+        },
+    )
+
+    result = analyze_commit(repository, commit_hash)
+    snapshot = build_snapshot(result, "demo")
+
+    assert _file(result, "output/.gitkeep").detection == LanguageDetection(
+        None,
+        "placeholder",
+        "gitkeep",
+    )
+    assert result.incomplete_files == ()
+    assert result.snapshot_verification is not None
+    assert result.snapshot_verification.completeness_status == "complete"
+    assert snapshot.collection_statuses["code"] == "complete"
+    assert snapshot.incomplete_files == {}
+
+
+def test_unverified_empty_gitkeep_remains_unknown(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    _create_repository(
+        repository,
+        {
+            "app.py": b"def app():\n    return 1\n",
+            "output/.gitkeep": b"",
+        },
+    )
+
+    result = analyze_repository(repository)
+
+    assert _file(result, "output/.gitkeep").detection == LanguageDetection(
+        None,
+        "unknown",
+    )
+    assert result.incomplete_files == ("output/.gitkeep",)
+
+
+def test_nonempty_gitkeep_remains_incomplete_source_coverage(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    commit_hash = _create_repository(
+        repository,
+        {
+            "app.py": b"def app():\n    return 1\n",
+            "output/.gitkeep": b"not empty",
+        },
+    )
+
+    result = analyze_commit(repository, commit_hash)
+
+    assert _file(result, "output/.gitkeep").detection == LanguageDetection(
+        None,
+        "unknown",
+    )
+    assert result.incomplete_files == ("output/.gitkeep",)
+
+
 def test_isolated_tree_exclusions_are_deduplicated_and_sorted(
     tmp_path: Path,
 ) -> None:
@@ -256,7 +323,13 @@ def test_isolated_tree_exclusions_are_deduplicated_and_sorted(
         "base_ref": "test",
         "included_paths": ["good.py", "z_broken.py"],
         "blob_manifest": [],
-        "excluded_paths": ["excluded.py", "z_broken.py", "excluded.py", "README.md"],
+        "excluded_paths": [
+            "excluded.py",
+            "z_broken.py",
+            "excluded.py",
+            "README.md",
+            "output/.gitkeep",
+        ],
         "deleted_paths": [],
     }
 
@@ -270,9 +343,15 @@ def test_isolated_tree_exclusions_are_deduplicated_and_sorted(
     snapshot = build_snapshot(result, "demo")
 
     assert result.snapshot_kind == "isolated_worktree"
-    assert result.incomplete_files == ("excluded.py", "z_broken.py")
+    assert result.incomplete_files == (
+        "excluded.py",
+        "output/.gitkeep",
+        "z_broken.py",
+    )
     assert snapshot.collection_statuses["code"] == "partial"
-    assert snapshot.incomplete_files == {"code": ["excluded.py", "z_broken.py"]}
+    assert snapshot.incomplete_files == {
+        "code": ["excluded.py", "output/.gitkeep", "z_broken.py"]
+    }
 
 
 def test_normalized_incomplete_paths_remain_unique_after_path_encoding(

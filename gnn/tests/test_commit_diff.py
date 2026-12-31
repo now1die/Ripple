@@ -19,6 +19,18 @@ def _git(repository: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
+def _git_bytes(
+    repository: Path, *arguments: str, input_data: bytes = b""
+) -> bytes:
+    result = subprocess.run(
+        ("git", "-C", str(repository), *arguments),
+        check=True,
+        capture_output=True,
+        input=input_data,
+    )
+    return result.stdout
+
+
 def _initialize_repository(path: Path) -> Path:
     path.mkdir()
     _git(path, "init", "-q")
@@ -158,6 +170,92 @@ def test_unrecognized_extension_is_not_silently_discarded(tmp_path: Path) -> Non
     assert changed_file.target_side.detection_status == "unknown"
 
 
+def test_path_only_gitkeep_detection_remains_unknown() -> None:
+    detection, status, error = commit_diff._classify_language("output/.gitkeep")
+
+    assert detection is not None
+    assert detection.category == "unknown"
+    assert status == "unknown"
+    assert error is None
+
+
+def test_empty_verified_gitkeep_is_placeholder_with_source_changes(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "module.py", "VALUE = 1\n")
+    _commit(repository, "parent")
+    _write(repository, "module.py", "VALUE = 2\n")
+    _write(repository, "output/.gitkeep", "")
+    commit = _commit(repository, "modify source and add empty placeholder")
+
+    result = extract_commit_diff(str(repository), commit)
+    placeholder = _changed_file(result, "output/.gitkeep")
+    module = _changed_file(result, "module.py")
+
+    assert placeholder.target_side is not None
+    assert placeholder.target_side.blob_status == "available"
+    assert placeholder.target_side.blob_oid
+    assert placeholder.target_side.detection_category == "placeholder"
+    assert placeholder.target_side.format == "gitkeep"
+    assert placeholder.target_side.detection_status == "non_source"
+    assert module.parent_side is not None
+    assert module.target_side is not None
+    assert module.parent_side.detection_status == "supported_source"
+    assert module.target_side.detection_status == "supported_source"
+
+
+def test_nonempty_gitkeep_remains_unknown(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "module.py", "VALUE = 1\n")
+    _commit(repository, "parent")
+    _write(repository, "module.py", "VALUE = 2\n")
+    _write(repository, "output/.gitkeep", "not empty\n")
+    commit = _commit(repository, "add nonempty gitkeep")
+
+    changed_file = _changed_file(
+        extract_commit_diff(str(repository), commit),
+        "output/.gitkeep",
+    )
+
+    assert changed_file.target_side is not None
+    assert changed_file.target_side.blob_status == "available"
+    assert changed_file.target_side.detection_category == "unknown"
+    assert changed_file.target_side.detection_status == "unknown"
+
+
+def test_unverified_gitkeep_content_remains_unknown(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "module.py", "VALUE = 1\n")
+    _commit(repository, "parent")
+    _write(repository, "module.py", "VALUE = 2\n")
+    _write(repository, "output/.gitkeep", "")
+    commit = _commit(repository, "add empty gitkeep")
+    original_git_bytes = commit_diff._git_bytes
+
+    def fail_blob_read(root: Path, *arguments: str) -> bytes:
+        if arguments[:2] == ("cat-file", "blob"):
+            raise GitHistoryError("blob contents are unavailable")
+        return original_git_bytes(root, *arguments)
+
+    monkeypatch.setattr(commit_diff, "_git_bytes", fail_blob_read)
+    changed_file = _changed_file(
+        extract_commit_diff(str(repository), commit),
+        "output/.gitkeep",
+    )
+
+    assert changed_file.target_side is not None
+    assert changed_file.target_side.blob_status == "unavailable"
+    assert changed_file.target_side.detection_category == "unknown"
+    assert changed_file.target_side.detection_status == "unknown"
+    assert changed_file.target_side.blob_error == "blob contents are unavailable"
+
+
 def test_added_and_deleted_source_files_have_explicit_missing_sides(
     tmp_path: Path,
 ) -> None:
@@ -268,6 +366,7 @@ def test_missing_parent_blob_is_reported_without_losing_detection(
     repository = _initialize_repository(tmp_path / "repo")
     _write(repository, "module.py", "VALUE = 1\n")
     parent = _commit(repository, "parent")
+    parent_blob_oid = _git(repository, "rev-parse", f"{parent}:module.py")
     _write(repository, "module.py", "VALUE = 2\n")
     commit = _commit(repository, "change source")
     original_git_bytes = commit_diff._git_bytes
@@ -275,7 +374,7 @@ def test_missing_parent_blob_is_reported_without_losing_detection(
     def fail_parent_blob(root: Path, *arguments: str) -> bytes:
         if (
             arguments[:2] == ("cat-file", "-t")
-            and arguments[-1] == f"{parent}:module.py"
+            and arguments[-1] == parent_blob_oid
         ):
             raise GitHistoryError("parent blob is unavailable")
         return original_git_bytes(root, *arguments)
@@ -291,3 +390,33 @@ def test_missing_parent_blob_is_reported_without_losing_detection(
     assert changed_file.parent_side.language == "python"
     assert changed_file.parent_side.blob_status == "unavailable"
     assert changed_file.parent_side.blob_error == "parent blob is unavailable"
+
+
+def test_target_symlink_mode_is_preserved_and_blob_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    repository = _initialize_repository(tmp_path / "repo")
+    _write(repository, "app.py", "def removed():\n    return 1\n")
+    _commit(repository, "parent")
+    (repository / "app.py").unlink()
+    link_blob = _git_bytes(
+        repository,
+        "hash-object",
+        "-w",
+        "--stdin",
+        input_data=b"target.py",
+    ).decode("ascii").strip()
+    _git(repository, "update-index", "--add", "--cacheinfo", f"120000,{link_blob},app.py")
+    _git(repository, "commit", "-q", "-m", "replace source with symlink")
+    commit = _git(repository, "rev-parse", "HEAD")
+
+    changed_file = _changed_file(
+        extract_commit_diff(str(repository), commit),
+        "app.py",
+    )
+
+    assert changed_file.target_side is not None
+    assert changed_file.target_side.mode == "120000"
+    assert changed_file.target_side.blob_status == "unavailable"
+    assert changed_file.target_side.blob_oid == link_blob
+    assert "symbolic link" in changed_file.target_side.blob_error

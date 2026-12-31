@@ -86,6 +86,7 @@ class ParsedPythonFile:
     language: str | None = "python"
     extraction_status: HistoricalExtractionStatus = "complete"
     extraction_errors: tuple[str, ...] = ()
+    source: bytes | None = None
 
     @property
     def available(self) -> bool:
@@ -295,6 +296,7 @@ def _function_record(
         executable_fingerprint=executable,
         documentation_fingerprint=documentation,
         token_fingerprint=tokens,
+        signature=_entity_signature(entity),
     )
 
 
@@ -471,6 +473,7 @@ def parse_historical_python(
         has_syntax_error=parsed.has_error,
         syntax_errors=syntax_errors,
         extraction_status="partial" if parsed.has_error else "complete",
+        source=source,
     )
 
 
@@ -715,6 +718,67 @@ def _identity_key(function: HistoricalFunction) -> tuple[object, ...]:
     return identity
 
 
+def _partial_extraction_body(
+    function: HistoricalFunction,
+) -> tuple[tuple[ast.stmt, ...], frozenset[str], int] | None:
+    if function.language != "python":
+        return None
+    try:
+        module = ast.parse(function.source_range)
+    except (SyntaxError, UnicodeError, ValueError):
+        return None
+    if len(module.body) != 1 or not isinstance(
+        module.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)
+    ):
+        return None
+
+    definition = module.body[0]
+    body = tuple(
+        definition.body[1:] if _is_docstring(definition) else definition.body
+    )
+    fragments = frozenset(
+        ast.dump(node, include_attributes=False)
+        for statement in body
+        for node in ast.walk(statement)
+    )
+    node_count = sum(sum(1 for _ in ast.walk(statement)) for statement in body)
+    return body, fragments, node_count
+
+
+def _is_partial_extraction_candidate(
+    before: HistoricalFunction,
+    after: HistoricalFunction,
+) -> bool:
+    if (
+        before.language != "python"
+        or before.file_path != after.file_path
+        or before.function_type != after.function_type
+        or before.qualified_name.rpartition(".")[0]
+        != after.qualified_name.rpartition(".")[0]
+        or before.entity.name == after.entity.name
+        or before.signature == after.signature
+    ):
+        return False
+
+    before_body = _partial_extraction_body(before)
+    after_body = _partial_extraction_body(after)
+    if before_body is None or after_body is None:
+        return False
+    _, old_fragments, old_node_count = before_body
+    new_statements, _, new_node_count = after_body
+    if len(new_statements) < 2 or new_node_count >= old_node_count:
+        return False
+
+    for statement in new_statements:
+        payload = statement.value if isinstance(statement, ast.Return) else statement
+        if (
+            payload is None
+            or ast.dump(payload, include_attributes=False) not in old_fragments
+        ):
+            return False
+    return True
+
+
 def _best_with_margin(
     scores: list[tuple[int, float]],
 ) -> tuple[int, float] | None:
@@ -754,7 +818,15 @@ def _ambiguous_candidate_reason(
     best: tuple[int, float] | None,
     reverse_best: tuple[int, float] | None,
     source_index: int,
+    *,
+    partial_extraction: bool = False,
 ) -> str:
+    if partial_extraction:
+        return (
+            "The candidate body is a strict structural subset of the previous "
+            "function with a changed signature. It may be a partial extraction, "
+            "so identity remains ambiguous."
+        )
     ordered = sorted(scores, key=lambda item: (-item[1], item[0]))
     if ordered[0][1] < _MATCH_THRESHOLD:
         return (
@@ -862,6 +934,11 @@ def match_historical_functions(
         index: _best_with_margin(candidates)
         for index, candidates in new_candidates.items()
     }
+    partial_extractions = {
+        (old_index, new_index)
+        for old_index, new_index in scores
+        if _is_partial_extraction_candidate(before[old_index], after[new_index])
+    }
 
     matched_pairs: set[tuple[int, int]] = set()
     for old_index, best in old_best.items():
@@ -869,7 +946,11 @@ def match_historical_functions(
             continue
         new_index, score = best
         reverse_best = new_best.get(new_index)
-        if reverse_best is not None and reverse_best[0] == old_index:
+        if (
+            reverse_best is not None
+            and reverse_best[0] == old_index
+            and (old_index, new_index) not in partial_extractions
+        ):
             matched_pairs.add((old_index, new_index))
             matches.append(
                 FunctionMatch(
@@ -975,6 +1056,11 @@ def match_historical_functions(
                                     old_best[index],
                                     new_best.get(candidate_index),
                                     index,
+                                    partial_extraction=(
+                                        index,
+                                        candidate_index,
+                                    )
+                                    in partial_extractions,
                                 ),
                             )
                             for candidate_index, score in old_candidates[index]
@@ -1004,6 +1090,11 @@ def match_historical_functions(
                                     new_best[index],
                                     old_best.get(candidate_index),
                                     index,
+                                    partial_extraction=(
+                                        candidate_index,
+                                        index,
+                                    )
+                                    in partial_extractions,
                                 ),
                             )
                             for candidate_index, score in new_candidates[index]

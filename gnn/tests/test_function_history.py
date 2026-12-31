@@ -247,6 +247,94 @@ def test_same_language_cross_file_move_matches_but_cross_language_does_not() -> 
     assert len(cross_language_result.unmatched_after) == 1
 
 
+def test_cfamily_partial_member_extraction_remains_ambiguous() -> None:
+    before = _parsed(
+        "python",
+        "extraction/languages/cfamily.py",
+        (
+            "class _CLinker:\n"
+            "    def member(\n"
+            "        self,\n"
+            "        classes: Iterable[Symbol],\n"
+            "        name: str,\n"
+            "        *,\n"
+            "        inherited_only: bool = False,\n"
+            "        seen: frozenset[str] = frozenset(),\n"
+            "    ) -> Found:\n"
+            "        classes = [item for item in classes if isinstance(item, CodeEntity)]\n"
+            "        if not inherited_only and classes:\n"
+            "            homes = {self.file_of[item.id].path for item in classes}\n"
+            "            own = tuple(\n"
+            "                child\n"
+            "                for full in dict.fromkeys(full_name(item) for item in classes)\n"
+            "                for child in self.by_full_name.get(f\"{full}.{name}\", ())\n"
+            "                if not homes.isdisjoint(self.reached(self.file_of[child.id].path))\n"
+            "            )\n"
+            "            if own:\n"
+            "                return own\n"
+            "            inherited_only = True\n"
+            "        return super().member(classes, name, inherited_only=inherited_only, seen=seen)\n"
+        ),
+    )
+    after = _parsed(
+        "python",
+        "extraction/languages/cfamily.py",
+        (
+            "class _CLinker:\n"
+            "    def own_members(\n"
+            "        self, classes: tuple[CodeEntity, ...], name: str\n"
+            "    ) -> tuple[Symbol, ...]:\n"
+            "        homes = {self.file_of[item.id].path for item in classes}\n"
+            "        return tuple(\n"
+            "            child\n"
+            "            for full in dict.fromkeys(full_name(item) for item in classes)\n"
+            "            for child in self.by_full_name.get(f\"{full}.{name}\", ())\n"
+            "            if not homes.isdisjoint(self.reached(self.file_of[child.id].path))\n"
+            "        )\n"
+        ),
+    )
+
+    result = match_historical_functions(before.functions, after.functions)
+
+    assert not result.matches
+    assert not result.unmatched_before
+    assert not result.unmatched_after
+    assert len(result.ambiguous_before) == len(result.ambiguous_after) == 1
+    old_candidate = result.ambiguous_before[0]
+    new_candidate = result.ambiguous_after[0]
+    assert old_candidate.function.entity.name == "member"
+    assert new_candidate.function.entity.name == "own_members"
+    assert old_candidate.candidates[0].function is new_candidate.function
+    assert new_candidate.candidates[0].function is old_candidate.function
+    assert old_candidate.candidates[0].match_status == "ambiguous"
+    assert new_candidate.candidates[0].match_status == "ambiguous"
+    assert "partial extraction" in old_candidate.candidates[0].reason
+
+
+def test_signature_changed_rename_is_still_matched_when_body_is_whole() -> None:
+    before = _parsed(
+        "python",
+        "sample.py",
+        "class Worker:\n"
+        "    def old_name(self, value: int) -> int:\n"
+        "        return value + 1\n",
+    )
+    after = _parsed(
+        "python",
+        "sample.py",
+        "class Worker:\n"
+        "    def new_name(self, value: float) -> int:\n"
+        "        return value + 1\n",
+    )
+
+    result = match_historical_functions(before.functions, after.functions)
+
+    assert len(result.matches) == 1
+    assert result.matches[0].match_status == "matched"
+    assert result.matches[0].before.entity.name == "old_name"
+    assert result.matches[0].after.entity.name == "new_name"
+
+
 def test_duplicate_overloads_remain_ambiguous_with_deterministic_candidates() -> None:
     before = _parsed(
         "java",

@@ -156,6 +156,22 @@ def test_hidden_unknown_file_is_not_mistaken_for_an_extension() -> None:
     )
 
 
+def test_gitkeep_is_a_placeholder_only_with_empty_content() -> None:
+    assert detect_language("output/.gitkeep") == LanguageDetection(
+        None,
+        "unknown",
+    )
+    assert detect_language("output/.gitkeep", content=b"") == LanguageDetection(
+        None,
+        "placeholder",
+        "gitkeep",
+    )
+    assert detect_language(
+        "output/.gitkeep",
+        content=b"not empty",
+    ) == LanguageDetection(None, "unknown")
+
+
 @pytest.mark.parametrize("file_path", ["README", "LICENSE", ".hidden", ""])
 def test_files_without_extensions_are_unknown(file_path: str) -> None:
     assert detect_language(file_path) == LanguageDetection(None, "unknown")

@@ -654,6 +654,7 @@ def test_missing_changed_source_blob_prevents_confident_labels(
     repository = _initialize_repository(tmp_path / "repo")
     _write(repository, "module.js", "function stable() { return 1; }\n")
     parent = _commit(repository, "parent")
+    parent_blob_oid = _git(repository, "rev-parse", f"{parent}:module.js")
     _write(repository, "module.js", "function stable() { return 2; }\n")
     commit = _commit(repository, "modify JavaScript")
     original_git_bytes = commit_diff._git_bytes
@@ -661,7 +662,7 @@ def test_missing_changed_source_blob_prevents_confident_labels(
     def fail_parent_blob(root: Path, *arguments: str) -> bytes:
         if (
             arguments[:2] == ("cat-file", "-t")
-            and arguments[-1] == f"{parent}:module.js"
+            and arguments[-1] == parent_blob_oid
         ):
             raise GitHistoryError("parent blob unavailable for test")
         return original_git_bytes(root, *arguments)
